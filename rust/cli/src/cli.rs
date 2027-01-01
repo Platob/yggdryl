@@ -4,7 +4,12 @@ use clap::{Parser, Subcommand};
 
 /// Yggdryl — Autonomous live-adaptive local & cloud AI agent shell.
 #[derive(Debug, Parser)]
-#[command(name = "yggdryl", version, about)]
+#[command(
+    name = "yggdryl",
+    version,
+    about = "Yggdryl — Modern live-adaptive local + cloud AI agent shell",
+    after_help = "Quick start:\n  yggdryl                     Launch the interactive guided shell (Tab autocompletes)\n  yggdryl doctor              Check hardware, local cache, AI memory, DRAM & cloud readiness\n  yggdryl ask \"hello\"         Run a single streamed prompt non-interactively\n  echo \"/status\" | yggdryl    Pipe prompts or slash commands cleanly"
+)]
 pub struct Cli {
     /// Model ID to use (e.g. `smollm2-135m-q4`, `qwen2.5-0.5b-q4`, `aws-claude-haiku`).
     #[arg(short, long, global = true)]
@@ -17,6 +22,10 @@ pub struct Cli {
     /// Custom local cache directory.
     #[arg(long, global = true)]
     pub cache_dir: Option<std::path::PathBuf>,
+
+    /// Disable ANSI color & spinner styling (also honors `NO_COLOR`).
+    #[arg(long, global = true)]
+    pub no_color: bool,
 
     /// Subcommand to execute (defaults to launching the interactive shell).
     #[command(subcommand)]
@@ -40,6 +49,12 @@ pub enum Commands {
         #[arg(long, default_value_t = 0.7)]
         temperature: f64,
     },
+
+    /// Run live 6-point health diagnostics across hardware, cache, memory & cloud.
+    Doctor,
+
+    /// Show a tailored quick-start guide for your machine.
+    Guide,
 
     /// Inspect host hardware profile and compute tier.
     Hardware,

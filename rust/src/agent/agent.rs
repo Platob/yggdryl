@@ -331,6 +331,14 @@ impl BaseAgent for Agent {
         self.history.write().await.clear();
     }
 
+    async fn pop_last_turn(&self) -> Option<String> {
+        let mut hist = self.history.write().await;
+        // Find the last User message and truncate from there onward.
+        let last_user_idx = hist.iter().rposition(|m| matches!(m.role, crate::llm::Role::User))?;
+        let popped = hist.drain(last_user_idx..).next()?;
+        Some(popped.content)
+    }
+
     fn available_tools(&self) -> Vec<(String, String)> {
         let mut items: Vec<(String, String)> = self
             .tools
@@ -339,6 +347,19 @@ impl BaseAgent for Agent {
             .collect();
         items.sort_by(|a, b| a.0.cmp(&b.0));
         items
+    }
+
+    fn generation_config(&self) -> GenerationConfig {
+        self.generation_config
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_generation_config(&self, config: GenerationConfig) {
+        if let Ok(mut guard) = self.generation_config.write() {
+            *guard = config.sanitized();
+        }
     }
 
     async fn respond(&self, user_input: &str) -> Result<AgentResponse> {

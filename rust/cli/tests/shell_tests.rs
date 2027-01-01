@@ -1,8 +1,12 @@
-//! Isolated tests for `yggdryl-cli` (`Shell`, slash command parser, and session interactions).
+//! Isolated tests for `yggdryl-cli` (`Shell`, slash commands, completion/hints, and ergonomics).
 
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use rustyline::completion::Completer;
+use rustyline::hint::{Hint, Hinter};
+use rustyline::history::DefaultHistory;
+use rustyline::Context;
 use tempfile::TempDir;
 
 use yggdryl::agent::{Agent, CalculatorTool};
@@ -14,7 +18,7 @@ use yggdryl::llm::{
     BaseLlm, FinishReason, GenerationRequest, GenerationResponse, TokenUsage,
 };
 use yggdryl::model::{ModelRegistry, ModelSpec};
-use yggdryl_cli::{Shell, ShellCommand, parse_command};
+use yggdryl_cli::{Shell, ShellCommand, ShellHelper, parse_command, suggest_commands};
 
 struct StaticLlm {
     registry: Arc<ModelRegistry>,
@@ -48,7 +52,7 @@ impl BaseLlm for StaticLlm {
             .map(|m| m.content.as_str())
             .unwrap_or("");
         Ok(GenerationResponse {
-            content: format!("shell-reply:{user}"),
+            content: format!("shell-reply[{}]:{user}", self.active_model().id),
             model_id: self.active_model().id,
             target: ExecutionTarget::LocalCpu,
             finish_reason: FinishReason::Stop,
@@ -67,9 +71,24 @@ impl BaseLlm for StaticLlm {
 }
 
 #[test]
-fn slash_command_parser_recognizes_all_commands() {
+fn slash_command_parser_recognizes_all_commands_and_suggests_typos() {
     assert_eq!(parse_command("hello"), None);
-    assert_eq!(parse_command("/help"), Some(ShellCommand::Help));
+    assert_eq!(parse_command("/"), Some(ShellCommand::QuickMenu));
+    assert_eq!(parse_command("/help"), Some(ShellCommand::Help(None)));
+    assert_eq!(
+        parse_command("/help model"),
+        Some(ShellCommand::Help(Some("model".to_string())))
+    );
+    assert_eq!(parse_command("/guide"), Some(ShellCommand::Guide));
+    assert_eq!(parse_command("/doctor"), Some(ShellCommand::Doctor));
+    assert_eq!(parse_command("/retry"), Some(ShellCommand::Retry));
+    assert_eq!(parse_command("/compact"), Some(ShellCommand::Memory { compact: true }));
+    assert_eq!(
+        parse_command("/uri s3a://bucket/dir//file.gguf"),
+        Some(ShellCommand::Uri(Some(
+            "s3a://bucket/dir//file.gguf".to_string()
+        )))
+    );
     assert_eq!(parse_command("/backends"), Some(ShellCommand::Backends));
     assert_eq!(
         parse_command("/model qwen2.5-0.5b-q4"),
@@ -84,10 +103,52 @@ fn slash_command_parser_recognizes_all_commands() {
         Some(ShellCommand::Cache { clear: true })
     );
     assert_eq!(parse_command("/exit"), Some(ShellCommand::Exit));
+
+    // Typo suggestion ("Did you mean ...?")
+    let suggestions = suggest_commands("modle");
+    assert!(suggestions.contains(&"model"));
+    match parse_command("/modle") {
+        Some(ShellCommand::Unknown(msg)) => assert!(msg.contains("Did you mean")),
+        other => panic!("expected Unknown with typo hint, got {other:?}"),
+    }
+}
+
+#[test]
+fn shell_helper_completes_commands_models_goals_and_provides_ghost_hints() {
+    let registry = Arc::new(ModelRegistry::with_presets());
+    let helper = ShellHelper::new(registry, false);
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+
+    // Command Tab completion
+    let (start, pairs) = helper.complete("/mod", 4, &ctx).expect("complete /mod");
+    assert_eq!(start, 0);
+    assert!(pairs.iter().any(|p| p.replacement == "/model "));
+    assert!(pairs.iter().any(|p| p.replacement == "/models"));
+
+    // Dynamic model Tab completion
+    let (start, pairs) = helper
+        .complete("/model q", 8, &ctx)
+        .expect("complete /model q");
+    assert_eq!(start, 7);
+    assert!(pairs.iter().any(|p| p.replacement == "qwen2.5-0.5b-q4"));
+
+    // Dynamic goal Tab completion
+    let (_, pairs) = helper
+        .complete("/goal low_", 10, &ctx)
+        .expect("complete /goal low_");
+    assert!(pairs.iter().any(|p| p.replacement == "low_latency"));
+    assert!(pairs.iter().any(|p| p.replacement == "low_cost"));
+
+    // Inline ghost hints
+    let hint = helper.hint("/mod", 4, &ctx).expect("hint /mod");
+    assert!(hint.display().starts_with("el"));
+    let hint_goal = helper.hint("/goal low_l", 11, &ctx).expect("hint /goal");
+    assert_eq!(hint_goal.completion(), Some("atency"));
 }
 
 #[tokio::test]
-async fn shell_executes_slash_commands_and_chat_turns() {
+async fn shell_executes_slash_commands_guided_flows_and_chat_turns() {
     let tmp = TempDir::new().expect("tempdir");
     let mut cache_cfg = CacheConfig::default();
     cache_cfg.root_dir = tmp.path().to_path_buf();
@@ -100,9 +161,38 @@ async fn shell_executes_slash_commands_and_chat_turns() {
 
     let shell = Shell::new(agent, registry, cache, None);
 
+    // Quick menu on bare `/`
+    let quick = shell.handle_line("/", None).await.expect("quick menu");
+    assert!(quick.text.contains("Quick Commands"));
+    assert!(quick.text.contains("/guide"));
+
+    // Categorized `/help` & focused `/help model`
     let help = shell.handle_line("/help", None).await.expect("help");
+    assert!(help.text.contains("Chat & Session"));
+    assert!(help.text.contains("Models & Routing"));
     assert!(help.text.contains("/models"));
     assert!(!help.should_exit);
+
+    let help_model = shell
+        .handle_line("/help model", None)
+        .await
+        .expect("help model");
+    assert!(help_model.text.contains("Command /model"));
+    assert!(help_model.text.contains("Example"));
+
+    // Guided tour & doctor
+    let guide = shell.handle_line("/guide", None).await.expect("guide");
+    assert!(guide.text.contains("Guided Quick-Start"));
+    let doctor = shell.handle_line("/doctor", None).await.expect("doctor");
+    assert!(doctor.text.contains("System Doctor"));
+
+    // Live URI inspector inside shell
+    let uri_out = shell
+        .handle_line("/uri s3a://ygg-models/gguf//smol.gguf?b=2&a=1", None)
+        .await
+        .expect("uri");
+    assert!(uri_out.text.contains("s3://ygg-models/gguf/smol.gguf?a=1&b=2"));
+    assert!(uri_out.text.contains("arn:aws:s3:::ygg-models/gguf/smol.gguf"));
 
     let models = shell.handle_line("/models", None).await.expect("models");
     assert!(models.text.contains("smollm2-135m-q4"));
@@ -111,18 +201,45 @@ async fn shell_executes_slash_commands_and_chat_turns() {
     let tools = shell.handle_line("/tools", None).await.expect("tools");
     assert!(tools.text.contains("calculator"));
 
+    // Chat turn + dynamic prompt check
     let chat = shell.handle_line("hello agent", None).await.expect("chat");
-    assert_eq!(chat.text, "shell-reply:hello agent");
+    assert_eq!(chat.text, "shell-reply[smollm2-135m-q4]:hello agent");
     assert!(chat.footer.expect("footer").contains("smollm2-135m-q4"));
+    assert!(shell.prompt_string().await.contains("smollm2-135m-q4"));
 
-    let switch = shell
-        .handle_line("/model qwen2.5-0.5b-q4", None)
-        .await
-        .expect("switch");
+    // Fuzzy prefix model switching (`/model qwen`) + `/retry`
+    let switch = shell.handle_line("/model qwen", None).await.expect("switch");
     assert!(switch.text.contains("qwen2.5-0.5b-q4"));
 
-    let hist = shell.handle_line("/history", None).await.expect("history");
-    assert!(hist.text.contains("hello agent"));
+    let retried = shell.handle_line("/retry", None).await.expect("retry");
+    assert_eq!(retried.text, "shell-reply[qwen2.5-0.5b-q4]:hello agent");
+    // `/retry` replaced the last turn cleanly (no duplicate turns in history!)
+    let hist_after_retry = shell.handle_line("/history", None).await.expect("hist");
+    assert!(hist_after_retry.text.contains("2 msgs"));
+
+    // Live generation tuning (`/tune`)
+    let tune_info = shell.handle_line("/tune", None).await.expect("tune");
+    assert!(tune_info.text.contains("Temperature"));
+    let tune_prec = shell
+        .handle_line("/tune precise", None)
+        .await
+        .expect("tune precise");
+    assert!(tune_prec.text.contains("0.10"));
+    let tune_toks = shell
+        .handle_line("/tune tokens 512", None)
+        .await
+        .expect("tune tokens");
+    assert!(tune_toks.text.contains("512"));
+
+    // 1-based numbered model switching (`/model 1`)
+    let num_switch = shell.handle_line("/model 1", None).await.expect("model 1");
+    assert!(num_switch.text.contains("Switched active model"));
+
+    // `/undo` removes the last turn cleanly
+    let undone = shell.handle_line("/undo", None).await.expect("undo");
+    assert!(undone.text.contains("Removed last turn"));
+    let empty_hist = shell.handle_line("/history", None).await.expect("empty hist");
+    assert!(empty_hist.text.contains("empty"));
 
     let clear = shell.handle_line("/clear", None).await.expect("clear");
     assert!(clear.text.contains("cleared"));

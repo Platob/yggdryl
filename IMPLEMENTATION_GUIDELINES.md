@@ -80,6 +80,8 @@ Every contribution to **Yggdryl** must follow these foundational rules:
         │   ├── lib.rs
         │   ├── cli.rs
         │   ├── commands.rs
+        │   ├── helper.rs          # Interactive Tab completion, inline ghost hints, highlighting & multi-line validation
+        │   ├── style.rs           # Zero-dependency ANSI `Theme`, progress bars & TTY `Spinner`
         │   ├── shell.rs
         │   └── main.rs
         └── tests/

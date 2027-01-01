@@ -145,8 +145,21 @@ pub trait BaseAgent: Send + Sync {
     /// Clears conversation history while preserving the system prompt.
     async fn clear_history(&self);
 
+    /// Removes the most recent user+assistant turn from history and returns the popped user prompt.
+    async fn pop_last_turn(&self) -> Option<String> {
+        None
+    }
+
     /// Lists registered tool names and descriptions.
     fn available_tools(&self) -> Vec<(String, String)>;
+
+    /// Returns the active `GenerationConfig` (temperature, max_tokens, top_p, etc.).
+    fn generation_config(&self) -> crate::llm::GenerationConfig {
+        crate::llm::GenerationConfig::default()
+    }
+
+    /// Updates the active `GenerationConfig` at runtime (permissively sanitized).
+    fn set_generation_config(&self, _config: crate::llm::GenerationConfig) {}
 
     /// Processes a user input turn and returns an `AgentResponse`.
     async fn respond(&self, user_input: &str) -> Result<AgentResponse>;
