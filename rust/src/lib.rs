@@ -178,6 +178,8 @@ pub mod prelude {
     pub use crate::uri::{
         Authority, BaseURI, BaseURL, BaseURN, ByteStream, HttpUri, Lri, Lrl, Lrn, MappedBytes,
         Mri, Mrl, Mrn, RamStore, RawUri, RfcUrn, Scheme, StreamBatchConfig, URI, URL, URN,
+        merge_uris, normalize_slash_path, resolve_uri_reference, uri_hash_sha256, uri_hash_short,
+        uri_hash_u64,
     };
     pub use crate::Runtime;
 }

@@ -42,7 +42,8 @@ Every contribution to **Yggdryl** must follow these foundational rules:
     │   ├── error.rs               # Unified `Error` enum & `Result<T>`
     │   ├── config.rs              # `Config`, `CacheConfig`, `SchedulerConfig`, `OptimizationGoal`
     │   ├── uri/                   # Shared `Scheme` + `BaseURI`/`URI`, `BaseURL`/`URL`, `BaseURN`/`URN`
-    │   │   ├── mod.rs             # `BaseURI` (getters/setters/with_*/create/delete/mmap/streaming/interop), `URI`, `RawUri`, `Authority`
+    │   │   ├── mod.rs             # `BaseURI` (getters/setters/with_*/path ops/hashing/create/delete/mmap/streaming/interop), `URI`, `RawUri`, `Authority`
+    │   │   ├── ops.rs             # Generic path ops, trailing-slash & dedup normalization, filename/ext ops, URI merge/resolve, SHA-256/FNV-1a hashing
     │   │   ├── scheme.rs          # `Scheme` multi-alias registry & central URI/URL/URN redirector
     │   │   ├── stream.rs          # `ByteStream`, `StreamBatchConfig`, zero-copy `MappedBytes` (`mmap`/RAM/`Bytes`)
     │   │   ├── local.rs           # Dedicated Disk `Lri`, `Lrl`, `Lrn` (`file://`, `local://`, `fs://`, OS paths)

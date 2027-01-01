@@ -477,9 +477,9 @@ pub struct Arl {
 impl Arl {
     /// Builds a canonical `s3://<bucket>/<key>` ARL.
     pub fn s3(bucket: &str, key: &str) -> Self {
-        let clean = key.trim_start_matches('/');
-        let inner = RawUri::new("s3", format!("/{clean}"))
-            .with_authority_value(Authority::new(bucket, None));
+        let path = crate::uri::normalize_slash_path(key, true, false, true, false);
+        let inner =
+            RawUri::new("s3", path).with_authority_value(Authority::new(bucket.trim(), None));
         Self {
             scheme: Scheme::S3,
             service: "s3".to_string(),
@@ -586,6 +586,9 @@ impl Arl {
                 }
                 if raw_uri.path.is_empty() {
                     raw_uri.path = "/".to_string();
+                } else {
+                    raw_uri.path =
+                        crate::uri::normalize_slash_path(&raw_uri.path, true, false, true, false);
                 }
                 Ok(Self {
                     scheme: Scheme::S3,
@@ -807,11 +810,8 @@ impl BaseURI for Arl {
     }
 
     fn set_path(&mut self, path: &str) -> Result<()> {
-        self.inner.path = if path.starts_with('/') {
-            path.to_string()
-        } else {
-            format!("/{path}")
-        };
+        let decoded = crate::uri::percent_decode(path)?;
+        self.inner.path = crate::uri::normalize_slash_path(&decoded, true, false, true, true);
         Ok(())
     }
 

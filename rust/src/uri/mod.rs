@@ -9,6 +9,7 @@
 pub mod http;
 pub mod local;
 pub mod mem;
+pub mod ops;
 pub mod scheme;
 pub mod stream;
 pub mod url;
@@ -28,6 +29,10 @@ use crate::error::{Error, Result};
 pub use http::HttpUri;
 pub use local::{Lri, Lrl, Lrn};
 pub use mem::{Mri, Mrl, Mrn, RamStore, ram_store};
+pub use ops::{
+    merge_uris, normalize_slash_path, resolve_uri_reference, uri_content_sha256, uri_hash_sha256,
+    uri_hash_short, uri_hash_u64, uri_shard_path,
+};
 pub use scheme::Scheme;
 pub use stream::{
     ByteStream, MappedBytes, StreamBatchConfig, collect_stream, rebatch_stream, stream_from_bytes,
@@ -540,6 +545,290 @@ pub trait BaseURI: Send + Sync {
     {
         self.set_fragment(fragment)?;
         Ok(self)
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic Path Operations, Trailing `/`, Deduplication & Filename Helpers
+    // -------------------------------------------------------------------------
+
+    /// Decoded non-empty path segments (works uniformly on URLs and URNs).
+    fn path_parts(&self) -> Vec<String> {
+        ops::uri_path_parts(self)
+    }
+
+    /// Number of non-empty path segments.
+    fn depth(&self) -> usize {
+        self.path_parts().len()
+    }
+
+    /// Returns `true` if the path ends with `/` (directory-like or root).
+    fn has_trailing_slash(&self) -> bool {
+        self.path().ends_with('/')
+    }
+
+    /// Returns `true` if this URI represents a root or trailing-slash directory path.
+    fn is_dir_like(&self) -> bool {
+        let p = self.path();
+        p == "/" || p.ends_with('/')
+    }
+
+    /// Decoded final filename segment, or `None` for root or trailing-slash directory paths.
+    fn file_name(&self) -> Option<String> {
+        ops::uri_file_name(self)
+    }
+
+    /// Filename stem (filename without final `.ext`), preserving dotfiles like `.gitignore`.
+    fn file_stem(&self) -> Option<String> {
+        ops::uri_file_stem(self)
+    }
+
+    /// Final file extension without leading `.`, or `None` if absent.
+    fn extension(&self) -> Option<String> {
+        ops::uri_extension(self)
+    }
+
+    /// Parent path string (preserving URN prefix if any), or `None` if at root.
+    fn parent_path(&self) -> Option<String> {
+        ops::uri_parent_path(self)
+    }
+
+    /// Returns a cloned URI pointing to the parent directory, or `None` if at root.
+    fn parent_uri(&self) -> Result<Option<Self>>
+    where
+        Self: Sized + Clone,
+    {
+        let Some(p) = self.parent_path() else {
+            return Ok(None);
+        };
+        let mut cloned = self.clone();
+        cloned.set_path(&p)?;
+        Ok(Some(cloned))
+    }
+
+    /// Computes relative path from `base` to `self` when both share scheme and authority/host.
+    fn relative_to(&self, base: &dyn BaseURI) -> Option<String> {
+        ops::relative_path_between(self, base)
+    }
+
+    /// Segment-aware prefix match (`"/models/v1"` starts with `"/models"`, not `"/mod"`).
+    fn starts_with_path(&self, prefix: &str) -> bool {
+        ops::path_starts_with(self, prefix)
+    }
+
+    /// Segment-aware suffix match (`"/a/b/c.gguf"` ends with `"b/c.gguf"`).
+    fn ends_with_path(&self, suffix: &str) -> bool {
+        ops::path_ends_with(self, suffix)
+    }
+
+    /// Joins a relative path (supporting multiple segments, `\`, `//`, `.`/`..`, and trailing `/`) in place.
+    fn join_path_in_place(&mut self, relative: &str) -> Result<()> {
+        let next = ops::join_uri_path(self, relative);
+        self.set_path(&next)
+    }
+
+    /// Joins multiple path segments in sequence in place.
+    fn join_paths_in_place(&mut self, parts: &[&str]) -> Result<()> {
+        for part in parts {
+            self.join_path_in_place(part)?;
+        }
+        Ok(())
+    }
+
+    /// Non-consuming fluent path join returning a cloned URI with `relative` cleanly appended.
+    fn join(&self, relative: &str) -> Result<Self>
+    where
+        Self: Sized + Clone,
+    {
+        let mut cloned = self.clone();
+        cloned.join_path_in_place(relative)?;
+        Ok(cloned)
+    }
+
+    /// Non-consuming fluent join of multiple path segments (`uri.join_all(&["a", "b", "c.gguf"])?`).
+    fn join_all(&self, parts: &[&str]) -> Result<Self>
+    where
+        Self: Sized + Clone,
+    {
+        let mut cloned = self.clone();
+        cloned.join_paths_in_place(parts)?;
+        Ok(cloned)
+    }
+
+    /// Removes the final path segment in place, returning `true` if a segment was popped.
+    fn pop_segment(&mut self) -> Result<bool> {
+        let Some(parent) = self.parent_path() else {
+            return Ok(false);
+        };
+        self.set_path(&parent)?;
+        Ok(true)
+    }
+
+    /// Replaces the final filename segment (or appends if directory/root) in place.
+    fn set_file_name(&mut self, name: &str) -> Result<()> {
+        let next = ops::replace_uri_file_name(self, name);
+        self.set_path(&next)
+    }
+
+    /// Fluent builder replacing the final filename segment.
+    fn with_file_name(mut self, name: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_file_name(name)?;
+        Ok(self)
+    }
+
+    /// Replaces the filename stem while preserving the existing extension in place.
+    fn set_file_stem(&mut self, stem: &str) -> Result<()> {
+        let next = ops::replace_uri_file_stem(self, stem);
+        self.set_path(&next)
+    }
+
+    /// Fluent builder replacing the filename stem while preserving extension.
+    fn with_file_stem(mut self, stem: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_file_stem(stem)?;
+        Ok(self)
+    }
+
+    /// Replaces, adds, or removes (`None`) the final file extension in place.
+    fn set_extension(&mut self, ext: Option<&str>) -> Result<()> {
+        if let Some(next) = ops::replace_uri_extension(self, ext) {
+            self.set_path(&next)?;
+        }
+        Ok(())
+    }
+
+    /// Fluent builder replacing, adding, or removing (`None`) the file extension.
+    fn with_extension(mut self, ext: Option<&str>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_extension(ext)?;
+        Ok(self)
+    }
+
+    /// Fluent builder inserting `suffix` before the extension (`"smol.gguf"` + `"-q4"` -> `"smol-q4.gguf"`).
+    fn with_suffix_before_ext(mut self, suffix: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        if let Some(next) = ops::append_suffix_before_ext(&self, suffix) {
+            self.set_path(&next)?;
+        }
+        Ok(self)
+    }
+
+    /// Ensures the path ends with a single trailing `/` in place (no duplicate `//`).
+    fn ensure_trailing_slash(&mut self) -> Result<()> {
+        let next = ops::set_trailing_slash_str(self, true);
+        self.set_path(&next)
+    }
+
+    /// Fluent builder ensuring a single trailing `/`.
+    fn with_trailing_slash(mut self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.ensure_trailing_slash()?;
+        Ok(self)
+    }
+
+    /// Strips any trailing `/` (preserving root `/`) in place.
+    fn strip_trailing_slash(&mut self) -> Result<()> {
+        let next = ops::set_trailing_slash_str(self, false);
+        self.set_path(&next)
+    }
+
+    /// Fluent builder removing any trailing `/` (preserving root `/`).
+    fn without_trailing_slash(mut self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.strip_trailing_slash()?;
+        Ok(self)
+    }
+
+    /// Deduplicates duplicate slashes (`//`) and collapses `.`/`..` segments in place.
+    fn dedup_path(&mut self) -> Result<()> {
+        let next = ops::dedup_uri_path_str(self);
+        self.set_path(&next)
+    }
+
+    /// Deduplicates query parameters in place (keeping the last value per key),
+    /// returning the number of duplicate entries removed.
+    fn dedup_query(&mut self) -> Result<usize> {
+        let orig = self.query();
+        if orig.len() <= 1 {
+            return Ok(0);
+        }
+        let mut deduped: Vec<(String, String)> = Vec::with_capacity(orig.len());
+        let mut removed = 0usize;
+        for (k, v) in orig {
+            if let Some(pos) = deduped.iter().position(|(ek, _)| ek == k) {
+                deduped[pos].1 = v.clone();
+                removed += 1;
+            } else {
+                deduped.push((k.clone(), v.clone()));
+            }
+        }
+        if removed > 0 {
+            self.set_query(deduped)?;
+        }
+        Ok(removed)
+    }
+
+    /// Fluent builder normalizing/deduplicating both path and query parameters.
+    fn normalized(mut self) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        let _ = self.dedup_path();
+        let _ = self.dedup_query();
+        Ok(self)
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic URI Merging, Relative Resolution & Deterministic Hashing
+    // -------------------------------------------------------------------------
+
+    /// Merges `other` onto `self` (combining paths cleanly, deduplicating & overriding
+    /// query parameters, and applying authority/fragment overrides).
+    fn merge(&self, other: &dyn BaseURI) -> Result<URI> {
+        ops::merge_uris(self, other)
+    }
+
+    /// Resolves an RFC 3986 reference (`../v2/a.gguf`, `/abs/path`, `?q=1`, `#frag`, `//host/p`, or full URI)
+    /// against `self`.
+    fn resolve_ref(&self, reference: &str) -> Result<URI> {
+        ops::resolve_uri_reference(self, reference)
+    }
+
+    /// Deterministic 64-char hex SHA-256 hash of `canonical_string()`.
+    fn hash_sha256(&self) -> String {
+        ops::uri_hash_sha256(self)
+    }
+
+    /// Deterministic 16-char short hex hash prefix of `hash_sha256()`.
+    fn hash_short(&self) -> String {
+        ops::uri_hash_short(self)
+    }
+
+    /// Deterministic cross-platform 64-bit FNV-1a hash of `canonical_string()`.
+    fn hash_u64(&self) -> u64 {
+        ops::uri_hash_u64(self)
+    }
+
+    /// Deterministic sharded relative path (`ab/cd/<sha256>`) for content-addressed storage.
+    fn shard_path(&self, levels: usize) -> PathBuf {
+        ops::uri_shard_path(self, levels)
+    }
+
+    /// Streams the underlying resource bytes via `read_stream` and computes its SHA-256 hex digest.
+    async fn content_sha256(&self) -> Result<String> {
+        ops::uri_content_sha256(self, &StreamBatchConfig::default()).await
     }
 
     // -------------------------------------------------------------------------
@@ -1466,27 +1755,11 @@ pub(crate) fn is_valid_scheme(s: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
-/// Normalizes a slash-separated path into canonical percent-encoded `/seg1/seg2`,
-/// resolving `.` and `..` segments and canonicalizing Windows drive letters (`c:` -> `C:`).
+/// Normalizes a slash-separated path into canonical percent-encoded `/seg1/seg2[/]`,
+/// deduplicating slashes, resolving `.` and `..` segments, preserving intentional trailing `/`,
+/// and canonicalizing Windows drive letters (`c:` -> `C:`).
 pub(crate) fn encode_canonical_segments(slashed: &str, preserve_windows_drive: bool) -> String {
-    let raw_segs: Vec<&str> = slashed.split('/').filter(|s| !s.is_empty()).collect();
-    let normalized = normalize_dot_segments(raw_segs, preserve_windows_drive);
-    if normalized.is_empty() {
-        return "/".to_string();
-    }
-    let encoded: Vec<String> = normalized
-        .into_iter()
-        .enumerate()
-        .map(|(idx, seg)| {
-            if preserve_windows_drive && idx == 0 && is_windows_drive_segment(&seg) {
-                let upper = (seg.as_bytes()[0] as char).to_ascii_uppercase();
-                format!("{upper}:")
-            } else {
-                percent_encode_segment(&seg)
-            }
-        })
-        .collect();
-    format!("/{}", encoded.join("/"))
+    ops::normalize_slash_path(slashed, true, preserve_windows_drive, true, true)
 }
 
 /// Collapses `.` and `..` segments without popping past a root or Windows drive letter.

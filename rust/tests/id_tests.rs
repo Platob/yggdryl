@@ -530,3 +530,148 @@ fn permissive_incoming_inputs_normalize_safely_project_wide() {
     assert!((clean.repeat_penalty - 0.5).abs() < 1e-6);
 }
 
+#[tokio::test]
+async fn generic_path_ops_trailing_slash_dedup_and_filename_mutations() {
+    // 1. Trailing `/` preservation, deduplication (`///` -> `/`), and directory creation on Disk
+    let dir_uri = URI::parse("file:///var///cache/./yggdryl/models///").unwrap();
+    assert_eq!(dir_uri.to_string(), "file:///var/cache/yggdryl/models/");
+    assert!(dir_uri.has_trailing_slash());
+    assert!(dir_uri.is_dir_like());
+    assert_eq!(dir_uri.file_name(), None);
+    assert_eq!(dir_uri.path_parts(), vec!["var", "cache", "yggdryl", "models"]);
+    assert_eq!(dir_uri.depth(), 4);
+
+    let stripped = dir_uri.clone().without_trailing_slash().unwrap();
+    assert_eq!(stripped.to_string(), "file:///var/cache/yggdryl/models");
+    assert!(!stripped.has_trailing_slash());
+    assert_eq!(stripped.file_name().as_deref(), Some("models"));
+
+    let re_slashed = stripped.clone().with_trailing_slash().unwrap();
+    assert_eq!(re_slashed, dir_uri);
+
+    // 2. Generic `join`, `join_all`, `pop_segment`, `parent_uri`, `relative_to`, `starts_with_path`, `ends_with_path`
+    let joined = dir_uri
+        .join_all(&["gguf//sub", "../v2", "smol.gguf"])
+        .unwrap();
+    assert_eq!(joined.to_string(), "file:///var/cache/yggdryl/models/gguf/v2/smol.gguf");
+    assert!(joined.starts_with_path("/var/cache/yggdryl"));
+    assert!(!joined.starts_with_path("/var/cac")); // segment-aware!
+    assert!(joined.ends_with_path("v2/smol.gguf"));
+    assert_eq!(joined.relative_to(&dir_uri).as_deref(), Some("gguf/v2/smol.gguf"));
+
+    let parent = joined.parent_uri().unwrap().expect("has parent");
+    assert_eq!(parent.to_string(), "file:///var/cache/yggdryl/models/gguf/v2");
+
+    // 3. Filename, stem, extension, suffix-before-ext mutations uniformly on URL & URN!
+    assert_eq!(joined.file_name().as_deref(), Some("smol.gguf"));
+    assert_eq!(joined.file_stem().as_deref(), Some("smol"));
+    assert_eq!(joined.extension().as_deref(), Some("gguf"));
+
+    let refined = joined
+        .clone()
+        .with_suffix_before_ext("-refined")
+        .unwrap()
+        .with_extension(Some(".arrow")) // permissive leading dot stripped
+        .unwrap();
+    assert_eq!(
+        refined.to_string(),
+        "file:///var/cache/yggdryl/models/gguf/v2/smol-refined.arrow"
+    );
+
+    let renamed = refined
+        .with_file_stem("tiny")
+        .unwrap()
+        .with_extension(None)
+        .unwrap();
+    assert_eq!(renamed.file_name().as_deref(), Some("tiny"));
+
+    let replaced = renamed.with_file_name("final.bin").unwrap();
+    assert_eq!(replaced.file_name().as_deref(), Some("final.bin"));
+
+    // Works identically on AWS ARN, S3 ARL, Memory MRN, and HTTP!
+    let arn = URI::parse("arn:aws:s3:::my-bucket/models/base.gguf").unwrap();
+    let arn_refined = arn
+        .with_suffix_before_ext("-q4")
+        .unwrap()
+        .with_extension(Some("arrow"))
+        .unwrap();
+    assert_eq!(arn_refined.to_string(), "arn:aws:s3:::my-bucket/models/base-q4.arrow");
+    assert_eq!(arn_refined.file_name().as_deref(), Some("base-q4.arrow"));
+    assert_eq!(arn_refined.extension().as_deref(), Some("arrow"));
+
+    let mrn = URI::parse("mrn:tensors:layer0/attn.bin").unwrap();
+    let mrn_joined = mrn.parent_uri().unwrap().unwrap().join("ffn.arrow").unwrap();
+    assert_eq!(mrn_joined.to_string(), "mrn:tensors:layer0/ffn.arrow");
+
+    // 4. Query deduplication + normalized()
+    let mut http = URI::parse("https://api.example.com/v1///chat?a=1&b=2&a=9").unwrap();
+    let removed = http.dedup_query().unwrap();
+    assert_eq!(removed, 1);
+    assert_eq!(http.query_param("a"), Some("9"));
+    assert_eq!(http.query_param("b"), Some("2"));
+    assert_eq!(http.normalized().unwrap().path(), "/v1/chat");
+
+    // 5. Disk directory creation via trailing `/` Lrl
+    let tmp = TempDir::new().unwrap();
+    let dir_lrl = Lrl::from_path(&tmp.path().join("auto_dir")).with_trailing_slash().unwrap();
+    assert!(dir_lrl.create().await.unwrap());
+    assert!(dir_lrl.to_path().unwrap().is_dir());
+    assert!(dir_lrl.delete().await.unwrap());
+    assert!(!dir_lrl.exists().await.unwrap());
+}
+
+#[tokio::test]
+async fn generic_uri_merging_relative_resolution_and_deterministic_hashing() {
+    // 1. URI merging (`merge`): joins paths, deduplicates/overrides query, overrides fragment
+    let base = URI::parse("https://hub.example.com/org/repo/?rev=v1&fmt=gguf#old").unwrap();
+    let overlay = URI::parse("https://hub.example.com/weights/smol.gguf?rev=v2&quant=q4#new").unwrap();
+    let merged = base.merge(&overlay).unwrap();
+    assert_eq!(merged.path(), "/org/repo/weights/smol.gguf");
+    assert_eq!(merged.query_param("rev"), Some("v2"));
+    assert_eq!(merged.query_param("fmt"), Some("gguf"));
+    assert_eq!(merged.query_param("quant"), Some("q4"));
+    assert_eq!(merged.fragment(), Some("new"));
+
+    // 2. RFC 3986 relative reference resolution (`resolve_ref`)
+    let doc = URI::parse("https://docs.yggdryl.dev/v1/guide/intro.html?lang=en#top").unwrap();
+    assert_eq!(
+        doc.resolve_ref("../api/uri.html?v=2#ops").unwrap().to_string(),
+        "https://docs.yggdryl.dev/v1/api/uri.html?v=2#ops"
+    );
+    assert_eq!(
+        doc.resolve_ref("/root/index.html").unwrap().to_string(),
+        "https://docs.yggdryl.dev/root/index.html"
+    );
+    assert_eq!(
+        doc.resolve_ref("#bottom").unwrap().to_string(),
+        "https://docs.yggdryl.dev/v1/guide/intro.html?lang=en#bottom"
+    );
+    assert_eq!(
+        doc.resolve_ref("//cdn.yggdryl.dev/assets/logo.png").unwrap().to_string(),
+        "https://cdn.yggdryl.dev/assets/logo.png"
+    );
+    assert_eq!(
+        doc.resolve_ref("s3a://bucket/models/a.gguf").unwrap().to_string(),
+        "s3://bucket/models/a.gguf"
+    );
+
+    // 3. Deterministic hashing (`hash_sha256`, `hash_short`, `hash_u64`, `shard_path`, `content_sha256`)
+    // Equivalent representations with reordered query params or different aliases produce IDENTICAL hashes!
+    let u1 = URI::parse("s3://my-bucket/models/smol.gguf?b=2&a=1#frag1").unwrap();
+    let u2 = URI::parse("s3a://my-bucket/models/smol.gguf?a=1&b=2#frag2").unwrap();
+    assert_eq!(u1.hash_sha256(), u2.hash_sha256());
+    assert_eq!(u1.hash_sha256().len(), 64);
+    assert_eq!(u1.hash_short().len(), 16);
+    assert_eq!(u1.hash_u64(), u2.hash_u64());
+    assert_eq!(u1.shard_path(2), u2.shard_path(2));
+
+    // Streaming `content_sha256` on RAM `Mrl`
+    let mem_uri = URI::from(Mrl::new("hash_test", "blob.bin").unwrap());
+    mem_uri.write_bytes(b"yggdryl-content-hash").await.unwrap();
+    let digest = mem_uri.content_sha256().await.unwrap();
+    assert_eq!(digest.len(), 64);
+    assert_eq!(digest, yggdryl::cache::DiskCache::sha256_bytes(b"yggdryl-content-hash"));
+    assert!(mem_uri.delete().await.unwrap());
+}
+
+

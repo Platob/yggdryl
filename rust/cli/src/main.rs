@@ -41,6 +41,11 @@ async fn run() -> Result<()> {
         println!("Display   : {parsed}");
         println!("Canonical : {}", parsed.canonical_string());
         println!("Scheme    : {:?} ({})", parsed.scheme_kind(), parsed.scheme());
+        println!("Hash      : {} (u64={:#018x})", parsed.hash_short(), parsed.hash_u64());
+        println!("Parts     : {:?}", parsed.path_parts());
+        if let Some(name) = parsed.file_name() {
+            println!("File      : {} (stem={:?}, ext={:?})", name, parsed.file_stem(), parsed.extension());
+        }
         println!("Cache Path: {}", parsed.to_cache_subpath().display());
         if let Ok(url) = parsed.to_url() {
             println!("As URL    : {url}");
