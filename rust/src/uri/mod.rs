@@ -1,0 +1,1538 @@
+//! Core URI architecture:
+//! - Shared `Scheme` enum (`scheme.rs`) serving as multi-alias registry and main redirector
+//! - `BaseURI` trait with full getters, setters, generic `with_*` builders, `clone_box`,
+//!   `URI`/`URL`/`URN` interop, and generic async byte I/O (`read_bytes`/`write_bytes`/`exists`/`delete`)
+//! - Dedicated Disk (`local.rs`: `Lri`/`Lrl`/`Lrn`), Memory (`mem.rs`: `Mri`/`Mrl`/`Mrn`),
+//!   HTTP/WS/HF (`http.rs`: `HttpUri`), AWS (`aws/uri.rs`: `Ari`/`Arl`/`Arn`),
+//!   generic `BaseURL`/`URL` (`url.rs`), and generic `BaseURN`/`URN` (`urn.rs`).
+
+pub mod http;
+pub mod local;
+pub mod mem;
+pub mod scheme;
+pub mod url;
+pub mod urn;
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+
+use crate::aws::uri::{Ari, Arl, Arn};
+use crate::error::{Error, Result};
+
+pub use http::HttpUri;
+pub use local::{Lri, Lrl, Lrn};
+pub use mem::{Mri, Mrl, Mrn, RamStore, ram_store};
+pub use scheme::Scheme;
+pub use url::{BaseURL, URL};
+pub use urn::{BaseURN, RfcUrn, URN};
+
+/// RFC 3986 authority component: `[userinfo@]host[:port]`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Authority {
+    /// Optional userinfo component (e.g. `user` or `user:pass`).
+    pub userinfo: Option<String>,
+    /// Hostname, IPv4, or bracketed IPv6 literal.
+    pub host: String,
+    /// Optional port number.
+    pub port: Option<u16>,
+}
+
+impl Authority {
+    /// Creates an `Authority` from host and optional port.
+    pub fn new(host: impl Into<String>, port: Option<u16>) -> Self {
+        Self {
+            userinfo: None,
+            host: host.into(),
+            port,
+        }
+    }
+
+    /// Getter for optional userinfo.
+    pub fn userinfo(&self) -> Option<&str> {
+        self.userinfo.as_deref()
+    }
+
+    /// Getter for host string.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
+    /// Getter for optional port.
+    pub fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// Setter for userinfo.
+    pub fn set_userinfo(&mut self, userinfo: Option<&str>) {
+        self.userinfo = userinfo.map(ToString::to_string);
+    }
+
+    /// Setter for host.
+    pub fn set_host(&mut self, host: impl Into<String>) {
+        self.host = host.into();
+    }
+
+    /// Setter for port.
+    pub fn set_port(&mut self, port: Option<u16>) {
+        self.port = port;
+    }
+
+    /// Fluent builder attaching a userinfo component.
+    pub fn with_userinfo(mut self, userinfo: impl Into<String>) -> Self {
+        self.userinfo = Some(userinfo.into());
+        self
+    }
+
+    /// Fluent builder updating the host component.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = host.into();
+        self
+    }
+
+    /// Fluent builder updating the port component.
+    pub fn with_port(mut self, port: Option<u16>) -> Self {
+        self.port = port;
+        self
+    }
+
+    /// Parses `[userinfo@]host[:port]` (supports bracketed IPv6 hosts like `[::1]:8080`).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let (userinfo, host_port) = match raw.rsplit_once('@') {
+            Some((u, hp)) => (Some(percent_decode(u)?), hp),
+            None => (None, raw),
+        };
+
+        let (host, port) = if host_port.starts_with('[') {
+            let end = host_port
+                .find(']')
+                .ok_or_else(|| Error::Config(format!("invalid IPv6 authority: '{raw}'")))?;
+            let host = host_port[..=end].to_string();
+            let rest = &host_port[end + 1..];
+            let port = if let Some(p_str) = rest.strip_prefix(':') {
+                Some(
+                    p_str
+                        .parse::<u16>()
+                        .map_err(|_| Error::Config(format!("invalid port in authority: '{raw}'")))?,
+                )
+            } else if rest.is_empty() {
+                None
+            } else {
+                return Err(Error::Config(format!("invalid authority suffix: '{raw}'")));
+            };
+            (host, port)
+        } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
+            if p_str.is_empty() {
+                (h.to_string(), None)
+            } else {
+                let port = p_str
+                    .parse::<u16>()
+                    .map_err(|_| Error::Config(format!("invalid port in authority: '{raw}'")))?;
+                (h.to_string(), Some(port))
+            }
+        } else {
+            (host_port.to_string(), None)
+        };
+
+        Ok(Self {
+            userinfo,
+            host,
+            port,
+        })
+    }
+
+    /// Returns `host` or `host:port` suitable for HTTP `Host` headers and AWS SigV4 signing.
+    pub fn host_header(&self) -> String {
+        match self.port {
+            Some(p) => format!("{}:{p}", self.host),
+            None => self.host.clone(),
+        }
+    }
+}
+
+impl fmt::Display for Authority {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(u) = &self.userinfo {
+            write!(f, "{}@", percent_encode_component(u))?;
+        }
+        write!(f, "{}", self.host)?;
+        if let Some(p) = self.port {
+            write!(f, ":{p}")?;
+        }
+        Ok(())
+    }
+}
+
+/// Core abstract `BaseURI` trait defining RFC 3986 getters, in-place setters, generic fluent
+/// `with_*` builders, `URI`/`URL`/`URN` interop, dynamic `clone_box`, canonical cache keying,
+/// and generic async byte I/O (`read_bytes`, `write_bytes`, `exists`, `delete`).
+#[async_trait]
+pub trait BaseURI: Send + Sync {
+    // -------------------------------------------------------------------------
+    // Getters
+    // -------------------------------------------------------------------------
+
+    /// Canonical `Scheme` family enum (`Local`, `Memory`, `Http`, `Https`, `S3`, `Arn`, ...).
+    fn scheme_kind(&self) -> Scheme;
+
+    /// Canonical lowercase URI scheme string (`file`, `mem`, `lrn`, `mrn`, `s3`, `arn`, `hf`, `https`, `urn`).
+    fn scheme(&self) -> &str;
+
+    /// Optional authority component (`userinfo@host:port`).
+    fn authority(&self) -> Option<&Authority> {
+        None
+    }
+
+    /// Path or scheme-specific body component.
+    fn path(&self) -> &str;
+
+    /// Ordered list of decoded `(key, value)` query arguments.
+    fn query(&self) -> &[(String, String)] {
+        &[]
+    }
+
+    /// Optional `#fragment`.
+    fn fragment(&self) -> Option<&str> {
+        None
+    }
+
+    /// Non-empty host from authority, if present.
+    fn host(&self) -> Option<&str> {
+        self.authority()
+            .map(|a| a.host.as_str())
+            .filter(|h| !h.is_empty())
+    }
+
+    /// Explicit port from authority, if present.
+    fn port(&self) -> Option<u16> {
+        self.authority().and_then(|a| a.port)
+    }
+
+    /// Optional userinfo from authority.
+    fn userinfo(&self) -> Option<&str> {
+        self.authority().and_then(|a| a.userinfo.as_deref())
+    }
+
+    /// Returns `host[:port]` when an authority with non-empty host is present.
+    fn host_header(&self) -> Option<String> {
+        self.authority()
+            .filter(|a| !a.host.is_empty())
+            .map(Authority::host_header)
+    }
+
+    /// Non-empty path segments split by `/`.
+    fn path_segments(&self) -> Vec<&str> {
+        self.path().split('/').filter(|s| !s.is_empty()).collect()
+    }
+
+    /// First query parameter matching `key`.
+    fn query_param(&self, key: &str) -> Option<&str> {
+        self.query()
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// All query parameter values matching `key` (in insertion order).
+    fn query_params(&self, key: &str) -> Vec<&str> {
+        self.query()
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    /// Query parameters collected into a deterministic sorted map (last value wins on duplicates).
+    fn query_map(&self) -> BTreeMap<String, String> {
+        self.query().iter().cloned().collect()
+    }
+
+    /// Canonically sorted RFC 3986 percent-encoded query string (used by AWS SigV4 and caches).
+    fn canonical_query(&self) -> String {
+        let q = self.query();
+        if q.is_empty() {
+            return String::new();
+        }
+        let mut encoded: Vec<(String, String)> = q
+            .iter()
+            .map(|(k, v)| (percent_encode_component(k), percent_encode_component(v)))
+            .collect();
+        encoded.sort();
+        encoded
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+
+    /// Deterministic canonical string (sorted query args, no fragment) suitable for cache indexing.
+    fn canonical_string(&self) -> String {
+        let mut out = format!("{}:", self.scheme());
+        if let Some(auth) = self.authority() {
+            out.push_str("//");
+            out.push_str(&auth.to_string());
+        }
+        out.push_str(self.path());
+        let q = self.canonical_query();
+        if !q.is_empty() {
+            out.push('?');
+            out.push_str(&q);
+        }
+        out
+    }
+
+    /// Converts this URI into a clean cross-platform relative path for disk caching.
+    fn to_cache_subpath(&self) -> PathBuf {
+        let mut rel = PathBuf::from(sanitize_path_segment(self.scheme()));
+        if let Some(auth) = self.authority() {
+            if !auth.host.is_empty() {
+                rel.push(sanitize_path_segment(&auth.host_header()));
+            }
+        }
+        let segments: Vec<&str> = self
+            .path()
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if segments.is_empty() {
+            rel.push("_root");
+        } else {
+            let last_idx = segments.len() - 1;
+            for (idx, seg) in segments.iter().enumerate() {
+                let clean = sanitize_path_segment(seg);
+                if idx == last_idx {
+                    let q = self.canonical_query();
+                    if !q.is_empty() {
+                        rel.push(sanitize_path_segment(&q));
+                    }
+                    rel.push(clean);
+                } else {
+                    rel.push(clean);
+                }
+            }
+        }
+        rel
+    }
+
+    // -------------------------------------------------------------------------
+    // Setters (&mut self, object-safe)
+    // -------------------------------------------------------------------------
+
+    /// Updates the URI scheme in place (validated by the concrete implementation).
+    fn set_scheme(&mut self, scheme: Scheme) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "scheme '{}' cannot be changed to '{}'",
+            self.scheme(),
+            scheme.as_str()
+        )))
+    }
+
+    /// Replaces or clears the authority component in place.
+    fn set_authority(&mut self, _authority: Option<Authority>) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "scheme '{}' does not support authority mutation",
+            self.scheme()
+        )))
+    }
+
+    /// Updates the host component inside `authority` in place.
+    fn set_host(&mut self, host: &str) -> Result<()> {
+        let mut auth = self
+            .authority()
+            .cloned()
+            .unwrap_or_else(|| Authority::new(host, None));
+        auth.set_host(host);
+        self.set_authority(Some(auth))
+    }
+
+    /// Updates or clears the port inside `authority` in place.
+    fn set_port(&mut self, port: Option<u16>) -> Result<()> {
+        let mut auth = self.authority().cloned().ok_or_else(|| {
+            Error::Config(format!(
+                "cannot set port on URI without authority: '{}'",
+                self.canonical_string()
+            ))
+        })?;
+        auth.set_port(port);
+        self.set_authority(Some(auth))
+    }
+
+    /// Updates or clears userinfo inside `authority` in place.
+    fn set_userinfo(&mut self, userinfo: Option<&str>) -> Result<()> {
+        let mut auth = self.authority().cloned().ok_or_else(|| {
+            Error::Config(format!(
+                "cannot set userinfo on URI without authority: '{}'",
+                self.canonical_string()
+            ))
+        })?;
+        auth.set_userinfo(userinfo);
+        self.set_authority(Some(auth))
+    }
+
+    /// Replaces the path or scheme-specific body in place.
+    fn set_path(&mut self, _path: &str) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "scheme '{}' does not support path mutation",
+            self.scheme()
+        )))
+    }
+
+    /// Replaces all query pairs in place.
+    fn set_query(&mut self, _query: Vec<(String, String)>) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "scheme '{}' does not support query parameters",
+            self.scheme()
+        )))
+    }
+
+    /// Sets (replaces existing or inserts) a single query parameter `(key, value)`.
+    fn set_query_param(&mut self, key: &str, value: &str) -> Result<()> {
+        let mut q = self.query().to_vec();
+        q.retain(|(k, _)| k != key);
+        q.push((key.to_string(), value.to_string()));
+        self.set_query(q)
+    }
+
+    /// Appends a query parameter `(key, value)` (allowing duplicate keys).
+    fn add_query_param(&mut self, key: &str, value: &str) -> Result<()> {
+        let mut q = self.query().to_vec();
+        q.push((key.to_string(), value.to_string()));
+        self.set_query(q)
+    }
+
+    /// Removes all query parameters matching `key`, returning `true` if any were removed.
+    fn remove_query_param(&mut self, key: &str) -> Result<bool> {
+        let mut q = self.query().to_vec();
+        let before = q.len();
+        q.retain(|(k, _)| k != key);
+        let removed = q.len() != before;
+        if removed {
+            self.set_query(q)?;
+        }
+        Ok(removed)
+    }
+
+    /// Clears all query parameters.
+    fn clear_query(&mut self) -> Result<()> {
+        self.set_query(Vec::new())
+    }
+
+    /// Replaces or clears the `#fragment` in place.
+    fn set_fragment(&mut self, _fragment: Option<&str>) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "scheme '{}' does not support fragment mutation",
+            self.scheme()
+        )))
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic fluent `with_*` builders (inherited by EVERY BaseURI type!)
+    // -------------------------------------------------------------------------
+
+    /// Fluent builder updating the scheme.
+    fn with_scheme(mut self, scheme: Scheme) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_scheme(scheme)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating the authority.
+    fn with_authority(mut self, authority: Option<Authority>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_authority(authority)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating the host.
+    fn with_host(mut self, host: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_host(host)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating the port.
+    fn with_port(mut self, port: Option<u16>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_port(port)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating userinfo.
+    fn with_userinfo(mut self, userinfo: Option<&str>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_userinfo(userinfo)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating the path.
+    fn with_path(mut self, path: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_path(path)?;
+        Ok(self)
+    }
+
+    /// Fluent builder replacing all query pairs.
+    fn with_query_pairs(mut self, query: Vec<(String, String)>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_query(query)?;
+        Ok(self)
+    }
+
+    /// Fluent builder setting (inserting or replacing) a query parameter.
+    fn with_query_param(mut self, key: &str, value: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_query_param(key, value)?;
+        Ok(self)
+    }
+
+    /// Fluent builder appending a query parameter (preserving duplicates).
+    fn with_added_query(mut self, key: &str, value: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.add_query_param(key, value)?;
+        Ok(self)
+    }
+
+    /// Fluent builder removing all query parameters matching `key`.
+    fn without_query_param(mut self, key: &str) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        let _ = self.remove_query_param(key)?;
+        Ok(self)
+    }
+
+    /// Fluent builder updating or clearing the `#fragment`.
+    fn with_fragment(mut self, fragment: Option<&str>) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        self.set_fragment(fragment)?;
+        Ok(self)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dynamic Cloning & URI/URL/URN Interop
+    // -------------------------------------------------------------------------
+
+    /// Clones this URI into a heap-allocated `Box<dyn BaseURI>` for polymorphic cloning.
+    fn clone_box(&self) -> Box<dyn BaseURI>;
+
+    /// Converts this resource identifier into a generic `URI`.
+    fn to_uri(&self) -> Result<URI> {
+        URI::parse(&self.canonical_string())
+    }
+
+    /// Resolves or converts this resource identifier into a concrete `URL`.
+    fn to_url(&self) -> Result<URL> {
+        self.to_uri()?.into_url()
+    }
+
+    /// Converts this resource identifier into a logical `URN`.
+    fn to_urn(&self) -> Result<URN> {
+        self.to_uri()?.into_urn()
+    }
+
+    // -------------------------------------------------------------------------
+    // Generic Async Byte I/O
+    // -------------------------------------------------------------------------
+
+    /// Reads all bytes from the underlying resource (disk, RAM, HTTP, or AWS S3).
+    async fn read_bytes(&self) -> Result<Vec<u8>>;
+
+    /// Writes all bytes to the underlying resource (atomic disk write, RAM store, HTTP PUT, or AWS S3 PUT).
+    async fn write_bytes(&self, data: &[u8]) -> Result<()>;
+
+    /// Checks whether the addressed resource currently exists.
+    async fn exists(&self) -> Result<bool>;
+
+    /// Deletes the addressed resource, returning `true` if it existed.
+    async fn delete(&self) -> Result<bool>;
+}
+
+impl Clone for Box<dyn BaseURI> {
+    fn clone(&self) -> Self {
+        self.clone_box()
+    }
+}
+
+/// Low-level RFC 3986 URI structure used as building block and fallback variant in `URI`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RawUri {
+    /// Normalized lowercase URI scheme.
+    pub scheme: String,
+    /// Optional authority (`//userinfo@host:port`).
+    pub authority: Option<Authority>,
+    /// Path component.
+    pub path: String,
+    /// Ordered list of decoded `(key, value)` query arguments.
+    pub query: Vec<(String, String)>,
+    /// Optional `#fragment`.
+    pub fragment: Option<String>,
+}
+
+impl RawUri {
+    /// Constructs a new `RawUri` with scheme and path.
+    pub fn new(scheme: impl Into<String>, path: impl Into<String>) -> Self {
+        Self {
+            scheme: scheme.into().to_ascii_lowercase(),
+            authority: None,
+            path: path.into(),
+            query: Vec::new(),
+            fragment: None,
+        }
+    }
+
+    /// Infallible builder attaching an `Authority`.
+    pub fn with_authority_value(mut self, authority: Authority) -> Self {
+        self.authority = Some(authority);
+        self
+    }
+
+    /// Infallible builder appending a query parameter `(key, value)`.
+    pub fn with_query_value(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.query.push((key.into(), value.into()));
+        self
+    }
+
+    /// Infallible builder attaching a fragment (`#fragment`).
+    pub fn with_fragment_value(mut self, fragment: impl Into<String>) -> Self {
+        self.fragment = Some(fragment.into());
+        self
+    }
+
+    /// Parses any RFC 3986 URI string.
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Config("empty URI".to_string()));
+        }
+
+        let (scheme_raw, after_scheme) = trimmed
+            .split_once(':')
+            .ok_or_else(|| Error::Config(format!("missing scheme in URI: '{trimmed}'")))?;
+
+        if !is_valid_scheme(scheme_raw) {
+            return Err(Error::Config(format!(
+                "invalid URI scheme '{scheme_raw}' in '{trimmed}'"
+            )));
+        }
+        let scheme = scheme_raw.to_ascii_lowercase();
+
+        let (before_frag, fragment) = match after_scheme.split_once('#') {
+            Some((left, frag)) => (left, Some(percent_decode(frag)?)),
+            None => (after_scheme, None),
+        };
+
+        let (hier_part, query_raw) = if matches!(scheme.as_str(), "urn" | "lrn" | "mrn") {
+            (before_frag, None)
+        } else {
+            match before_frag.split_once('?') {
+                Some((left, q)) => (left, Some(q)),
+                None => (before_frag, None),
+            }
+        };
+
+        let (authority, path) = if let Some(after_slashes) = hier_part.strip_prefix("//") {
+            match after_slashes.find('/') {
+                Some(idx) => {
+                    let auth_raw = &after_slashes[..idx];
+                    let path_part = &after_slashes[idx..];
+                    let authority = if auth_raw.is_empty() {
+                        Some(Authority::new("", None))
+                    } else {
+                        Some(Authority::parse(auth_raw)?)
+                    };
+                    (authority, path_part.to_string())
+                }
+                None => {
+                    let authority = if after_slashes.is_empty() {
+                        Some(Authority::new("", None))
+                    } else {
+                        Some(Authority::parse(after_slashes)?)
+                    };
+                    (authority, String::new())
+                }
+            }
+        } else {
+            (None, hier_part.to_string())
+        };
+
+        let query = match query_raw {
+            Some(q) if !q.is_empty() => parse_query_pairs(q)?,
+            _ => Vec::new(),
+        };
+
+        Ok(Self {
+            scheme,
+            authority,
+            path,
+            query,
+            fragment,
+        })
+    }
+
+    /// Joins a path segment cleanly onto `path`.
+    pub fn join_path(&self, segment: &str) -> Self {
+        let mut cloned = self.clone();
+        let base = cloned.path.trim_end_matches('/');
+        let add = segment.trim_start_matches('/');
+        cloned.path = if base.is_empty() {
+            format!("/{add}")
+        } else if add.is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}/{add}")
+        };
+        cloned
+    }
+
+    /// Returns the raw query string preserving insertion order.
+    pub fn encoded_query(&self) -> String {
+        self.query
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    percent_encode_component(k),
+                    percent_encode_component(v)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    }
+}
+
+#[async_trait]
+impl BaseURI for RawUri {
+    fn scheme_kind(&self) -> Scheme {
+        Scheme::parse(&self.scheme).unwrap_or_else(|_| Scheme::Custom(self.scheme.clone()))
+    }
+
+    fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    fn authority(&self) -> Option<&Authority> {
+        self.authority.as_ref()
+    }
+
+    fn path(&self) -> &str {
+        &self.path
+    }
+
+    fn query(&self) -> &[(String, String)] {
+        &self.query
+    }
+
+    fn fragment(&self) -> Option<&str> {
+        self.fragment.as_deref()
+    }
+
+    fn set_scheme(&mut self, scheme: Scheme) -> Result<()> {
+        self.scheme = scheme.as_str().to_string();
+        Ok(())
+    }
+
+    fn set_authority(&mut self, authority: Option<Authority>) -> Result<()> {
+        self.authority = authority;
+        Ok(())
+    }
+
+    fn set_path(&mut self, path: &str) -> Result<()> {
+        self.path = path.to_string();
+        Ok(())
+    }
+
+    fn set_query(&mut self, query: Vec<(String, String)>) -> Result<()> {
+        self.query = query;
+        Ok(())
+    }
+
+    fn set_fragment(&mut self, fragment: Option<&str>) -> Result<()> {
+        self.fragment = fragment.map(ToString::to_string);
+        Ok(())
+    }
+
+    fn clone_box(&self) -> Box<dyn BaseURI> {
+        Box::new(self.clone())
+    }
+
+    fn to_uri(&self) -> Result<URI> {
+        Ok(URI::Raw(self.clone()))
+    }
+
+    async fn read_bytes(&self) -> Result<Vec<u8>> {
+        Err(Error::Unsupported(format!(
+            "raw URI scheme '{}' does not support direct byte reads",
+            self.scheme
+        )))
+    }
+
+    async fn write_bytes(&self, _data: &[u8]) -> Result<()> {
+        Err(Error::Unsupported(format!(
+            "raw URI scheme '{}' does not support direct byte writes",
+            self.scheme
+        )))
+    }
+
+    async fn exists(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn delete(&self) -> Result<bool> {
+        Err(Error::Unsupported(format!(
+            "raw URI scheme '{}' does not support deletion",
+            self.scheme
+        )))
+    }
+}
+
+impl fmt::Display for RawUri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:", self.scheme)?;
+        if let Some(auth) = &self.authority {
+            write!(f, "//{auth}")?;
+        }
+        write!(f, "{}", self.path)?;
+        if !self.query.is_empty() {
+            write!(f, "?{}", self.encoded_query())?;
+        }
+        if let Some(frag) = &self.fragment {
+            write!(f, "#{}", percent_encode_component(frag))?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for RawUri {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+/// Generic adaptive `URI` enum unifying `URL` (locators) and `URN` (names),
+/// redirecting via `Scheme::redirect_uri` to specialized implementations:
+/// - `URI::Url(URL)` -> `Lrl` (Disk), `Mrl` (RAM), `Arl` (AWS), `HttpUri` (HTTP/WS/HF)
+/// - `URI::Urn(URN)` -> `Lrn` (Disk name), `Mrn` (RAM name), `Arn` (AWS ARN), `RfcUrn` (RFC 8141)
+/// - `URI::Raw(RawUri)` -> arbitrary RFC 3986 fallback
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum URI {
+    /// Any concrete locator (`Lrl`, `Mrl`, `Arl`, `HttpUri`).
+    Url(URL),
+    /// Any logical resource name (`Lrn`, `Mrn`, `Arn`, `RfcUrn`).
+    Urn(URN),
+    /// Fallback arbitrary RFC 3986 URI.
+    Raw(RawUri),
+}
+
+impl URI {
+    /// Parses any string by delegating to the central `Scheme::redirect_uri` dispatcher.
+    pub fn parse(raw: &str) -> Result<Self> {
+        Scheme::redirect_uri(raw)
+    }
+
+    /// Creates a disk-backed `URI::Url(URL::Lrl(...))` from a filesystem `Path`.
+    pub fn from_local_path(path: &Path) -> Self {
+        Self::Url(URL::from_local_path(path))
+    }
+
+    /// Creates a RAM-backed `URI::Url(URL::Mrl(...))` in `namespace` at `path`.
+    pub fn from_mem(namespace: &str, path: &str) -> Result<Self> {
+        Ok(Self::Url(URL::from_mem(namespace, path)?))
+    }
+
+    /// Returns `true` if this `URI` wraps a `URL`.
+    pub fn is_url(&self) -> bool {
+        matches!(self, Self::Url(_))
+    }
+
+    /// Returns `true` if this `URI` wraps a `URN`.
+    pub fn is_urn(&self) -> bool {
+        matches!(self, Self::Urn(_))
+    }
+
+    /// Borrows the inner `URL` if this is `URI::Url`.
+    pub fn as_url(&self) -> Option<&URL> {
+        match self {
+            Self::Url(u) => Some(u),
+            _ => None,
+        }
+    }
+
+    /// Borrows the inner `URN` if this is `URI::Urn`.
+    pub fn as_urn(&self) -> Option<&URN> {
+        match self {
+            Self::Urn(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// Consumes `self` and converts/resolves it into a concrete `URL`.
+    pub fn into_url(self) -> Result<URL> {
+        match self {
+            Self::Url(u) => Ok(u),
+            Self::Urn(n) => n.resolve_url(),
+            Self::Raw(r) => URL::parse(&r.to_string()),
+        }
+    }
+
+    /// Consumes `self` and converts it into a logical `URN`.
+    pub fn into_urn(self) -> Result<URN> {
+        match self {
+            Self::Urn(n) => Ok(n),
+            Self::Url(u) => u.to_urn(),
+            Self::Raw(r) => URN::parse(&r.to_string()),
+        }
+    }
+
+    /// Projects this `URI` into a specialized disk `Lri` if it addresses a local disk resource (`Lrl` or `Lrn`).
+    pub fn as_lri(&self) -> Option<Lri> {
+        match self {
+            Self::Url(URL::Lrl(l)) => Some(Lri::Lrl(l.clone())),
+            Self::Urn(URN::Lrn(n)) => Some(Lri::Lrn(n.clone())),
+            _ => None,
+        }
+    }
+
+    /// Projects this `URI` into a specialized RAM `Mri` if it addresses a memory resource (`Mrl` or `Mrn`).
+    pub fn as_mri(&self) -> Option<Mri> {
+        match self {
+            Self::Url(URL::Mrl(l)) => Some(Mri::Mrl(l.clone())),
+            Self::Urn(URN::Mrn(n)) => Some(Mri::Mrn(n.clone())),
+            _ => None,
+        }
+    }
+
+    /// Projects this `URI` into a specialized AWS `Ari` if it addresses an AWS resource (`Arl` or `Arn`).
+    pub fn as_ari(&self) -> Option<Ari> {
+        match self {
+            Self::Url(URL::Arl(l)) => Some(Ari::Arl(l.clone())),
+            Self::Urn(URN::Arn(a)) => Some(Ari::Arn(a.clone())),
+            _ => None,
+        }
+    }
+
+    /// Borrows the inner `HttpUri` if this is `URI::Url(URL::Http(_))`.
+    pub fn as_http(&self) -> Option<&HttpUri> {
+        match self {
+            Self::Url(URL::Http(h)) => Some(h),
+            _ => None,
+        }
+    }
+}
+
+#[async_trait]
+impl BaseURI for URI {
+    fn scheme_kind(&self) -> Scheme {
+        match self {
+            Self::Url(v) => v.scheme_kind(),
+            Self::Urn(v) => v.scheme_kind(),
+            Self::Raw(v) => v.scheme_kind(),
+        }
+    }
+
+    fn scheme(&self) -> &str {
+        match self {
+            Self::Url(v) => v.scheme(),
+            Self::Urn(v) => v.scheme(),
+            Self::Raw(v) => v.scheme(),
+        }
+    }
+
+    fn authority(&self) -> Option<&Authority> {
+        match self {
+            Self::Url(v) => v.authority(),
+            Self::Urn(v) => v.authority(),
+            Self::Raw(v) => v.authority(),
+        }
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Url(v) => v.path(),
+            Self::Urn(v) => v.path(),
+            Self::Raw(v) => v.path(),
+        }
+    }
+
+    fn query(&self) -> &[(String, String)] {
+        match self {
+            Self::Url(v) => v.query(),
+            Self::Urn(v) => v.query(),
+            Self::Raw(v) => v.query(),
+        }
+    }
+
+    fn fragment(&self) -> Option<&str> {
+        match self {
+            Self::Url(v) => v.fragment(),
+            Self::Urn(v) => v.fragment(),
+            Self::Raw(v) => v.fragment(),
+        }
+    }
+
+    fn set_scheme(&mut self, scheme: Scheme) -> Result<()> {
+        match self {
+            Self::Url(v) => v.set_scheme(scheme),
+            Self::Urn(v) => v.set_scheme(scheme),
+            Self::Raw(v) => v.set_scheme(scheme),
+        }
+    }
+
+    fn set_authority(&mut self, authority: Option<Authority>) -> Result<()> {
+        match self {
+            Self::Url(v) => v.set_authority(authority),
+            Self::Urn(v) => v.set_authority(authority),
+            Self::Raw(v) => v.set_authority(authority),
+        }
+    }
+
+    fn set_path(&mut self, path: &str) -> Result<()> {
+        match self {
+            Self::Url(v) => v.set_path(path),
+            Self::Urn(v) => v.set_path(path),
+            Self::Raw(v) => v.set_path(path),
+        }
+    }
+
+    fn set_query(&mut self, query: Vec<(String, String)>) -> Result<()> {
+        match self {
+            Self::Url(v) => v.set_query(query),
+            Self::Urn(v) => v.set_query(query),
+            Self::Raw(v) => v.set_query(query),
+        }
+    }
+
+    fn set_fragment(&mut self, fragment: Option<&str>) -> Result<()> {
+        match self {
+            Self::Url(v) => v.set_fragment(fragment),
+            Self::Urn(v) => v.set_fragment(fragment),
+            Self::Raw(v) => v.set_fragment(fragment),
+        }
+    }
+
+    fn clone_box(&self) -> Box<dyn BaseURI> {
+        Box::new(self.clone())
+    }
+
+    fn to_uri(&self) -> Result<URI> {
+        Ok(self.clone())
+    }
+
+    fn to_url(&self) -> Result<URL> {
+        self.clone().into_url()
+    }
+
+    fn to_urn(&self) -> Result<URN> {
+        self.clone().into_urn()
+    }
+
+    fn canonical_string(&self) -> String {
+        match self {
+            Self::Url(v) => v.canonical_string(),
+            Self::Urn(v) => v.canonical_string(),
+            Self::Raw(v) => v.canonical_string(),
+        }
+    }
+
+    fn to_cache_subpath(&self) -> PathBuf {
+        match self {
+            Self::Url(v) => v.to_cache_subpath(),
+            Self::Urn(v) => v.to_cache_subpath(),
+            Self::Raw(v) => v.to_cache_subpath(),
+        }
+    }
+
+    async fn read_bytes(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Url(v) => v.read_bytes().await,
+            Self::Urn(v) => v.read_bytes().await,
+            Self::Raw(v) => v.read_bytes().await,
+        }
+    }
+
+    async fn write_bytes(&self, data: &[u8]) -> Result<()> {
+        match self {
+            Self::Url(v) => v.write_bytes(data).await,
+            Self::Urn(v) => v.write_bytes(data).await,
+            Self::Raw(v) => v.write_bytes(data).await,
+        }
+    }
+
+    async fn exists(&self) -> Result<bool> {
+        match self {
+            Self::Url(v) => v.exists().await,
+            Self::Urn(v) => v.exists().await,
+            Self::Raw(v) => v.exists().await,
+        }
+    }
+
+    async fn delete(&self) -> Result<bool> {
+        match self {
+            Self::Url(v) => v.delete().await,
+            Self::Urn(v) => v.delete().await,
+            Self::Raw(v) => v.delete().await,
+        }
+    }
+}
+
+impl fmt::Display for URI {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(v) => write!(f, "{v}"),
+            Self::Urn(v) => write!(f, "{v}"),
+            Self::Raw(v) => write!(f, "{v}"),
+        }
+    }
+}
+
+impl FromStr for URI {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for URI {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for URI {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        URI::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Interop `From` / `TryFrom` implementations across URI, URL, URN & specialists
+// -----------------------------------------------------------------------------
+
+impl From<URL> for URI {
+    fn from(v: URL) -> Self {
+        Self::Url(v)
+    }
+}
+impl From<URN> for URI {
+    fn from(v: URN) -> Self {
+        Self::Urn(v)
+    }
+}
+impl From<Lri> for URI {
+    fn from(v: Lri) -> Self {
+        match v {
+            Lri::Lrl(l) => Self::Url(URL::Lrl(l)),
+            Lri::Lrn(n) => Self::Urn(URN::Lrn(n)),
+        }
+    }
+}
+impl From<Lrl> for URI {
+    fn from(v: Lrl) -> Self {
+        Self::Url(URL::Lrl(v))
+    }
+}
+impl From<Lrn> for URI {
+    fn from(v: Lrn) -> Self {
+        Self::Urn(URN::Lrn(v))
+    }
+}
+impl From<Mri> for URI {
+    fn from(v: Mri) -> Self {
+        match v {
+            Mri::Mrl(l) => Self::Url(URL::Mrl(l)),
+            Mri::Mrn(n) => Self::Urn(URN::Mrn(n)),
+        }
+    }
+}
+impl From<Mrl> for URI {
+    fn from(v: Mrl) -> Self {
+        Self::Url(URL::Mrl(v))
+    }
+}
+impl From<Mrn> for URI {
+    fn from(v: Mrn) -> Self {
+        Self::Urn(URN::Mrn(v))
+    }
+}
+impl From<Ari> for URI {
+    fn from(v: Ari) -> Self {
+        match v {
+            Ari::Arl(l) => Self::Url(URL::Arl(l)),
+            Ari::Arn(a) => Self::Urn(URN::Arn(a)),
+        }
+    }
+}
+impl From<Arn> for URI {
+    fn from(v: Arn) -> Self {
+        Self::Urn(URN::Arn(v))
+    }
+}
+impl From<Arl> for URI {
+    fn from(v: Arl) -> Self {
+        Self::Url(URL::Arl(v))
+    }
+}
+impl From<HttpUri> for URI {
+    fn from(v: HttpUri) -> Self {
+        Self::Url(URL::Http(v))
+    }
+}
+impl From<RfcUrn> for URI {
+    fn from(v: RfcUrn) -> Self {
+        Self::Urn(URN::Rfc(v))
+    }
+}
+impl From<RawUri> for URI {
+    fn from(v: RawUri) -> Self {
+        Self::Raw(v)
+    }
+}
+
+impl TryFrom<URI> for Lri {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        v.as_lri()
+            .ok_or_else(|| Error::Config(format!("URI '{v}' is not a local disk LRI")))
+    }
+}
+impl TryFrom<URI> for Lrl {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Url(URL::Lrl(l)) => Ok(l),
+            URI::Urn(URN::Lrn(n)) => Ok(n.to_lrl()),
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to disk LRL"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for Lrn {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Urn(URN::Lrn(n)) => Ok(n),
+            URI::Url(URL::Lrl(l)) => l.to_lrn(),
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to disk LRN"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for Mri {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        v.as_mri()
+            .ok_or_else(|| Error::Config(format!("URI '{v}' is not a memory MRI")))
+    }
+}
+impl TryFrom<URI> for Mrl {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Url(URL::Mrl(l)) => Ok(l),
+            URI::Urn(URN::Mrn(n)) => Ok(n.to_mrl()),
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to memory MRL"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for Mrn {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Urn(URN::Mrn(n)) => Ok(n),
+            URI::Url(URL::Mrl(l)) => l.to_mrn(),
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to memory MRN"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for Ari {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        v.as_ari()
+            .ok_or_else(|| Error::Config(format!("URI '{v}' is not an AWS ARI")))
+    }
+}
+impl TryFrom<URI> for Arl {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Url(URL::Arl(l)) => Ok(l),
+            URI::Urn(URN::Arn(a)) => match a.resolve_url()? {
+                URL::Arl(l) => Ok(l),
+                _ => Err(Error::Config(format!("ARN '{a}' did not resolve to ARL"))),
+            },
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to AWS ARL"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for Arn {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Urn(URN::Arn(a)) => Ok(a),
+            URI::Url(URL::Arl(l)) => l.to_arn(),
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to AWS ARN"
+            ))),
+        }
+    }
+}
+impl TryFrom<URI> for HttpUri {
+    type Error = Error;
+
+    fn try_from(v: URI) -> Result<Self> {
+        match v {
+            URI::Url(URL::Http(h)) => Ok(h),
+            URI::Urn(URN::Rfc(r)) => match r.resolve_url()? {
+                URL::Http(h) => Ok(h),
+                _ => Err(Error::Config(format!("URN '{r}' did not resolve to HttpUri"))),
+            },
+            other => Err(Error::Config(format!(
+                "URI '{other}' cannot be converted to HttpUri"
+            ))),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Shared cross-platform normalization & percent-encoding utilities
+// -----------------------------------------------------------------------------
+
+/// Detects native Windows (`C:\...`, `C:/...`, `\\server\share`, `\\?\C:\...`)
+/// or Unix/POSIX (`/path`, `./path`, `../path`, `.\path`, `..\path`) local paths.
+pub(crate) fn is_native_local_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let win_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/');
+    win_drive
+        || s.starts_with(r"\\")
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with(r".\")
+        || s.starts_with(r"..\")
+}
+
+/// Validates RFC 3986 scheme syntax: `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`.
+pub(crate) fn is_valid_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Normalizes a slash-separated path into canonical percent-encoded `/seg1/seg2`,
+/// resolving `.` and `..` segments and canonicalizing Windows drive letters (`c:` -> `C:`).
+pub(crate) fn encode_canonical_segments(slashed: &str, preserve_windows_drive: bool) -> String {
+    let raw_segs: Vec<&str> = slashed.split('/').filter(|s| !s.is_empty()).collect();
+    let normalized = normalize_dot_segments(raw_segs, preserve_windows_drive);
+    if normalized.is_empty() {
+        return "/".to_string();
+    }
+    let encoded: Vec<String> = normalized
+        .into_iter()
+        .enumerate()
+        .map(|(idx, seg)| {
+            if preserve_windows_drive && idx == 0 && is_windows_drive_segment(&seg) {
+                let upper = (seg.as_bytes()[0] as char).to_ascii_uppercase();
+                format!("{upper}:")
+            } else {
+                percent_encode_segment(&seg)
+            }
+        })
+        .collect();
+    format!("/{}", encoded.join("/"))
+}
+
+/// Collapses `.` and `..` segments without popping past a root or Windows drive letter.
+pub(crate) fn normalize_dot_segments(
+    segments: Vec<&str>,
+    preserve_windows_drive: bool,
+) -> Vec<String> {
+    let mut stack: Vec<String> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        match seg {
+            "." => {}
+            ".." => {
+                let can_pop = match stack.last() {
+                    Some(last)
+                        if preserve_windows_drive
+                            && stack.len() == 1
+                            && is_windows_drive_segment(last) =>
+                    {
+                        false
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if can_pop {
+                    stack.pop();
+                }
+            }
+            other => stack.push(other.to_string()),
+        }
+    }
+    stack
+}
+
+fn is_windows_drive_segment(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Parses `a=1&b=2` into decoded `(key, value)` pairs.
+pub(crate) fn parse_query_pairs(query: &str) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        pairs.push((percent_decode(k)?, percent_decode(v)?));
+    }
+    Ok(pairs)
+}
+
+/// RFC 3986 unreserved percent-encoding for query keys, values, fragments, and userinfo.
+pub fn percent_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if is_unreserved(*byte) {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// Percent-encodes a single URI path segment.
+pub fn percent_encode_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        if is_unreserved(*byte)
+            || matches!(
+                *byte,
+                b'@' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'='
+            )
+        {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
+/// Decodes `%XX` sequences into UTF-8 text.
+pub fn percent_decode(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(Error::Config(format!(
+                    "truncated percent-encoding in '{input}'"
+                )));
+            }
+            let hi = from_hex(bytes[i + 1])?;
+            let lo = from_hex(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| Error::Config(format!("invalid UTF-8 in percent-decoded URI: {e}")))
+}
+
+fn is_unreserved(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
+}
+
+fn from_hex(b: u8) -> Result<u8> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(Error::Config(format!("invalid hex digit '{}'", b as char))),
+    }
+}
+
+/// Sanitizes an arbitrary identifier segment into a safe cross-platform path component.
+pub(crate) fn sanitize_path_segment(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "_".to_string()
+    } else {
+        cleaned
+    }
+}

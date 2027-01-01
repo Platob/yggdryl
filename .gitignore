@@ -1,0 +1,21 @@
+# Rust build artifacts
+/rust/target/
+target/
+**/*.rs.bk
+*.pdb
+
+# Local model cache & runtime state
+.yggdryl/
+*.gguf
+*.safetensors
+*.bin
+
+# Environment & secrets
+.env
+.env.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
