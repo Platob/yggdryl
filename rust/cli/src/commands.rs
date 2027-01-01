@@ -95,6 +95,38 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         category: CommandCategory::Chat,
     },
     CommandSpec {
+        name: "agents",
+        aliases: &["swarm"],
+        args: "",
+        summary: "List all agents (custom/forked, templates, tuned & raw model defaults)",
+        example: "/agents",
+        category: CommandCategory::Chat,
+    },
+    CommandSpec {
+        name: "agent",
+        aliases: &["use", "a"],
+        args: "[#|name|uri|new|fork|tree|child|delegate]",
+        summary: "Choose, create, fork/template, inspect tree, CRUD nested children or delegate via @A2A",
+        example: "/agent 1   or   /agent fork my-branch   or   /agent tree   or   /agent delegate <task>",
+        category: CommandCategory::Chat,
+    },
+    CommandSpec {
+        name: "auto",
+        aliases: &["autonomous", "mode"],
+        args: "[on|off]",
+        summary: "Toggle Autonomous vs Guided mode (critical-only escalations when on)",
+        example: "/auto on",
+        category: CommandCategory::Chat,
+    },
+    CommandSpec {
+        name: "stats",
+        aliases: &["cost", "usage"],
+        args: "",
+        summary: "Show token stats, A2A/prompt savings & simulated cloud pricing ($)",
+        example: "/stats",
+        category: CommandCategory::Chat,
+    },
+    CommandSpec {
         name: "tune",
         aliases: &["gen"],
         args: "[preset|key val]",
@@ -106,7 +138,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "exit",
         aliases: &["quit", "q"],
         args: "",
-        summary: "Exit the shell (saves history)",
+        summary: "Exit the shell (saves active agent & command history)",
         example: "/exit",
         category: CommandCategory::Chat,
     },
@@ -115,16 +147,24 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "models",
         aliases: &["ls"],
         args: "",
-        summary: "List numbered local (hf), tuned & cloud (aws) models with badges",
+        summary: "List numbered raw (hf), rewritten/tuned & cloud (aws) binary models",
         example: "/models",
         category: CommandCategory::Models,
     },
     CommandSpec {
         name: "model",
-        aliases: &["use", "m"],
+        aliases: &["m"],
         args: "[id|#|prefix]",
-        summary: "Show active model or switch by ID, number, or prefix",
+        summary: "Show or switch the binary model backing the active agent",
         example: "/model 1   or   /model yggdryl",
+        category: CommandCategory::Models,
+    },
+    CommandSpec {
+        name: "reflections",
+        aliases: &["rfl", "feed"],
+        args: "[limit]",
+        summary: "Show centralized streaming reflections, critiques & A2A exchanges",
+        example: "/reflections 15",
         category: CommandCategory::Models,
     },
     CommandSpec {
@@ -157,6 +197,22 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         args: "[base] [preset]",
         summary: "Build & activate pre-integrated Yggdryl local model (yggdryl-local-q4)",
         example: "/finetune smollm2-135m-q4 yggdryl_tuned",
+        category: CommandCategory::Models,
+    },
+    CommandSpec {
+        name: "consolidate",
+        aliases: &["distill"],
+        args: "[base_model]",
+        summary: "Distill Arrow memory + corrections into rewritten model & purge heavy context",
+        example: "/consolidate smollm2-135m-q4",
+        category: CommandCategory::Models,
+    },
+    CommandSpec {
+        name: "benchmark",
+        aliases: &["bench"],
+        args: "[base] [refined]",
+        summary: "Benchmark raw base vs refined project model on live prompts & footprint",
+        example: "/benchmark smollm2-135m-q4 yggdryl-local-q4",
         category: CommandCategory::Models,
     },
     CommandSpec {
@@ -292,6 +348,23 @@ pub enum ShellCommand {
     Uri(Option<String>),
     /// List Mixture-of-Experts profiles and live per-category telemetry (`/experts`).
     Experts,
+    /// List all agents (custom/forked, templates, tuned & raw model defaults).
+    Agents,
+    /// Choose, create, fork/template, inspect tree, CRUD nested children, route, optimize, or delegate via @A2A.
+    Agent(Option<String>),
+    /// Toggle Autonomous vs Guided mode (`/auto [on|off]`).
+    Auto(Option<String>),
+    /// Show token stats & simulated cloud pricing (`/stats`).
+    Stats,
+    /// Show centralized streaming reflections & A2A exchanges (`/reflections [limit]`).
+    Reflections(Option<usize>),
+    /// Distill Arrow memory + corrections into rewritten GGUF model & purge heavy context.
+    Consolidate(Option<String>),
+    /// Benchmark raw base vs refined project-tuned model (`/benchmark [base] [refined]`).
+    Benchmark {
+        base_model: Option<String>,
+        refined_model: Option<String>,
+    },
     /// Build & activate the pre-integrated Yggdryl project-optimized local model (`/finetune [base] [preset]`).
     FineTune {
         base_model: Option<String>,
@@ -377,7 +450,25 @@ pub fn parse_command(input: &str) -> Option<ShellCommand> {
         "doctor" | "check" | "diag" => ShellCommand::Doctor,
         "retry" | "again" | "r" => ShellCommand::Retry,
         "undo" | "back" => ShellCommand::Undo,
-        "model" | "use" | "m" => ShellCommand::Model(arg.map(ToString::to_string)),
+        "agents" | "swarm" => match arg {
+            None => ShellCommand::Agents,
+            Some(rest) => ShellCommand::Agent(Some(rest.to_string())),
+        },
+        "agent" | "use" | "a" => ShellCommand::Agent(arg.map(ToString::to_string)),
+        "auto" | "autonomous" | "mode" => ShellCommand::Auto(arg.map(ToString::to_string)),
+        "stats" | "cost" | "usage" => ShellCommand::Stats,
+        "reflections" | "rfl" | "feed" => {
+            ShellCommand::Reflections(arg.and_then(|s| s.parse::<usize>().ok()))
+        }
+        "consolidate" | "distill" => ShellCommand::Consolidate(arg.map(ToString::to_string)),
+        "benchmark" | "bench" => {
+            let mut toks = arg.unwrap_or("").split_whitespace();
+            ShellCommand::Benchmark {
+                base_model: toks.next().map(ToString::to_string),
+                refined_model: toks.next().map(ToString::to_string),
+            }
+        }
+        "model" | "m" => ShellCommand::Model(arg.map(ToString::to_string)),
         "models" | "ls" => ShellCommand::Models,
         "hardware" | "hw" => ShellCommand::Hardware,
         "backends" | "pool" => ShellCommand::Backends,

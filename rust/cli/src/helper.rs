@@ -54,9 +54,27 @@ impl ShellHelper {
 
     fn arg_candidates(&self, cmd: &str) -> Vec<String> {
         match cmd {
-            "model" | "use" | "m" | "improve" | "refine" | "shrink" | "finetune" | "ft" => {
-                self.model_ids()
+            "model" | "m" | "improve" | "refine" | "shrink" | "finetune" | "ft"
+            | "consolidate" | "distill" | "benchmark" | "bench" => self.model_ids(),
+            "agent" | "agents" | "use" | "a" | "swarm" => {
+                let mut opts = vec![
+                    "list".to_string(),
+                    "new".to_string(),
+                    "fork".to_string(),
+                    "template".to_string(),
+                    "delete".to_string(),
+                    "gc".to_string(),
+                    "tree".to_string(),
+                    "route".to_string(),
+                    "optimize".to_string(),
+                    "child".to_string(),
+                    "delegate".to_string(),
+                    "replicate".to_string(),
+                ];
+                opts.extend(self.model_ids());
+                opts
             }
+            "auto" | "autonomous" | "mode" => vec!["on".to_string(), "off".to_string()],
             "goal" | "optimize" | "route" => GOALS.iter().map(|s| s.to_string()).collect(),
             "tune" | "gen" => vec![
                 "precise".to_string(),
@@ -86,6 +104,12 @@ impl ShellHelper {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            ("agent" | "agents" | "use" | "a", "child") => vec![
+                "list".to_string(),
+                "create".to_string(),
+                "update".to_string(),
+                "delete".to_string(),
+            ],
             ("improve" | "refine" | "shrink" | "finetune" | "ft", _) => vec![
                 "yggdryl_tuned".to_string(),
                 "balanced".to_string(),

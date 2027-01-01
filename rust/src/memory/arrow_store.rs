@@ -169,21 +169,37 @@ impl ArrowMemoryStore {
         let dir = yggdryl_ai_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("context_memory.arrow");
-        let storage_uri = URI::from(Lrl::from_path(&path));
+        Self::open_sync(URI::from(Lrl::from_path(&path)), config, dram)
+    }
 
+    /// Synchronously opens an `ArrowMemoryStore` at any `URI` (`Lrl` disk file or `Mrl` RAM URI),
+    /// loading existing records via zero-copy OS `mmap` if already present on disk.
+    pub fn open_sync(
+        storage_uri: URI,
+        config: ArrowMemoryConfig,
+        dram: Option<Arc<DramPool>>,
+    ) -> Result<Self> {
         let mut loaded = Vec::new();
         let mut last_bytes = 0u64;
-        if path.exists() {
-            if let Ok(file) = std::fs::File::open(&path) {
-                if let Ok(meta) = file.metadata() {
-                    last_bytes = meta.len();
-                    if last_bytes > 0 {
-                        // SAFETY: Read-only mmap over atomically written Arrow IPC file.
-                        if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
-                            if let Ok(recs) =
-                                decode_arrow_ipc_bytes(&mmap, config.embedding_dim)
-                            {
-                                loaded = recs;
+
+        if let Some(lrl) = storage_uri.as_url().and_then(|u| u.as_lrl()) {
+            if let Ok(path) = lrl.to_path() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if path.exists() {
+                    if let Ok(file) = std::fs::File::open(&path) {
+                        if let Ok(meta) = file.metadata() {
+                            last_bytes = meta.len();
+                            if last_bytes > 0 {
+                                // SAFETY: Read-only mmap over atomically written Arrow IPC file.
+                                if let Ok(mmap) = unsafe { memmap2::Mmap::map(&file) } {
+                                    if let Ok(recs) =
+                                        decode_arrow_ipc_bytes(&mmap, config.embedding_dim)
+                                    {
+                                        loaded = recs;
+                                    }
+                                }
                             }
                         }
                     }
@@ -201,6 +217,38 @@ impl ArrowMemoryStore {
                 last_arrow_bytes: last_bytes,
             }),
         })
+    }
+
+    /// Copies all current Arrow IPC memory records into a brand-new `ArrowMemoryStore` at `dest_uri`
+    /// (used when forking/copying an `Agent` or instantiating from a template).
+    pub async fn copy_to_uri(&self, dest_uri: URI) -> Result<Self> {
+        let cloned_records = self
+            .inner
+            .read()
+            .map(|g| g.records.clone())
+            .unwrap_or_default();
+        let store = Self {
+            storage_uri: dest_uri,
+            config: self.config.clone(),
+            dram: self.dram.clone(),
+            inner: RwLock::new(StoreInner {
+                records: cloned_records,
+                compactions: 0,
+                last_arrow_bytes: 0,
+            }),
+        };
+        if !store.is_empty() {
+            let _ = store.flush().await?;
+        }
+        Ok(store)
+    }
+
+    /// Returns `true` when zero memory records are stored.
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .read()
+            .map(|g| g.records.is_empty())
+            .unwrap_or(true)
     }
 
     /// Opens (and loads via `read_mmap()` if existing) an `ArrowMemoryStore` at any `URI`.

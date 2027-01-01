@@ -1,7 +1,19 @@
-//! Agent & Tool abstractions (`BaseAgent`, `BaseTool`), concrete `Agent`, and built-in tools.
+//! Unified `Agent` middleware (`BaseAgent`, `Agent`, `AgentManager`), `BaseTool`,
+//! `SelfCritic`, `PromptOptimizer`, compact `@A2A` protocol, `ReflectionHub`, and `SelfImprover`.
+//!
+//! Architecture:
+//! - `Model` (`src/model`): pure binary source model (raw or rewritten GGUF / cloud endpoint).
+//! - `Agent` (`src/agent`): URI-addressed middleware coupling a `Model` (via `BaseLlm`), isolated
+//!   Arrow IPC memory (`<uri>/memory.arrow`), conversation history, stats, `SelfCritic`,
+//!   `PromptOptimizer`, self-improvement/consolidation, fork/template cloning, AND recursive
+//!   nested inner `Agent`s (full CRUD + recursive routing + hierarchy optimization).
+//! - `Engine` (`src/engine`): live auto-adaptive local CPU/GPU/cache + AWS cloud runtime.
 
 pub mod agent;
+pub mod critic;
+pub mod manager;
 pub mod moe;
+pub mod protocol;
 pub mod self_improve;
 pub mod tools;
 
@@ -11,13 +23,27 @@ use serde_json::Value;
 
 use crate::engine::{ExecutionTarget, StreamCallback};
 use crate::error::Result;
-use crate::llm::{ChatMessage, TokenUsage};
+use crate::llm::{ChatMessage, SessionStats, TokenUsage};
+use crate::memory::{ArrowMemoryStore, ContextCategory};
+use crate::uri::URI;
 
-pub use agent::Agent;
+pub use agent::{
+    Agent, AgentChildSummary, AgentChildUpdate, AgentKind, AgentManifest, AgentProfile,
+    AgentRoute, HierarchyOptimizationReport, sanitize_agent_segment,
+};
+pub use critic::{
+    AgentMode, InputAssessment, OptimizedPrompt, PromptOptimizer, ResultCheck, SelfCritic,
+};
+pub use manager::{
+    AgentGcReport, AgentManager, AgentSummary, ConsolidationReport, DEFAULT_AGENT_IDLE_TTL_SECS,
+    DEFAULT_MAX_CUSTOM_AGENTS, DelegationResult,
+};
 pub use moe::{ExpertDecision, ExpertProfile, ExpertSnapshot, ExpertTelemetry, MoeRouter};
+pub use protocol::{A2AMessage, A2AOp, ReflectionEvent, ReflectionHub, ReflectionKind};
 pub use self_improve::{
-    PROJECT_MODEL_ID, QuantBits, RefinedModelManifest, RefinedTensor, RefinementConfig,
-    RefinementPreset, RefinementReport, SelfImprover, YggdrylProjectProfile,
+    BenchmarkCase, BenchmarkReport, ModelBenchmarkRow, PROJECT_MODEL_ID, QuantBits,
+    RefinedModelManifest, RefinedTensor, RefinementConfig, RefinementPreset, RefinementReport,
+    SelfImprover, YggdrylProjectProfile,
 };
 pub use tools::{CacheStatsTool, CalculatorTool, ListDirTool, ReadFileTool, SystemInfoTool};
 
@@ -70,21 +96,29 @@ pub enum AgentAction {
     },
 }
 
-/// Context snapshot describing an agent's session state.
+/// Context snapshot describing a URI-addressed agent's live state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentContext {
-    /// Unique session identifier.
-    pub session_id: String,
+    /// Unique agent `URI` pointing directly to its storage folder (e.g. `file:///.../agents/my-work`).
+    pub uri: URI,
+    /// Agent/session name derived directly from `uri.file_name()`.
+    pub name: String,
+    /// Agent role kind (`model_default`, `custom`, `template`, `specialist`).
+    pub kind: AgentKind,
     /// Active system prompt.
     pub system_prompt: String,
-    /// Active model identifier.
+    /// Active backing binary `Model` identifier.
     pub model_id: String,
-    /// Number of messages currently in memory.
+    /// Number of messages currently in conversation history.
     pub message_count: usize,
     /// Estimated tokens currently occupying context memory.
     pub estimated_tokens: usize,
     /// Maximum token budget before automatic context compaction.
     pub max_context_tokens: usize,
+    /// Number of direct nested inner agents.
+    pub child_count: usize,
+    /// Semantic domain compartment.
+    pub domain: ContextCategory,
 }
 
 /// Full turn response returned by a `BaseAgent`.
@@ -122,22 +156,25 @@ pub trait BaseTool: Send + Sync {
     async fn execute(&self, arguments: Value) -> Result<ToolResult>;
 }
 
-/// Core abstract `BaseAgent` trait governing multi-turn conversation, memory, and tool use.
+/// Core abstract `BaseAgent` trait governing URI-identified unified agents, memory, tools, and turns.
 #[async_trait]
 pub trait BaseAgent: Send + Sync {
-    /// Agent name.
+    /// Unique `URI` pointing directly to this agent's storage folder (serves as its unique ID).
+    fn uri(&self) -> &URI;
+
+    /// Agent name derived from `uri.file_name()`.
     fn name(&self) -> &str;
 
     /// Current execution state.
     fn state(&self) -> AgentState;
 
-    /// Snapshot of current session context.
+    /// Snapshot of current agent context.
     async fn context(&self) -> AgentContext;
 
     /// Updates the system prompt.
     async fn set_system_prompt(&self, prompt: String);
 
-    /// Switches the active model used by the agent.
+    /// Switches the active backing `Model` used by the agent.
     async fn set_model(&self, model_id: &str) -> Result<String>;
 
     /// Returns a copy of the conversation history.
@@ -161,6 +198,29 @@ pub trait BaseAgent: Send + Sync {
 
     /// Updates the active `GenerationConfig` at runtime (permissively sanitized).
     fn set_generation_config(&self, _config: crate::llm::GenerationConfig) {}
+
+    /// Returns the agent's active autonomy mode (`Guided` or `Autonomous`).
+    fn mode(&self) -> AgentMode {
+        AgentMode::Guided
+    }
+
+    /// Updates the agent's autonomy mode (`Guided` or `Autonomous`).
+    fn set_mode(&self, _mode: AgentMode) {}
+
+    /// Returns cumulative per-agent token & simulated pricing statistics.
+    fn stats(&self) -> SessionStats {
+        SessionStats::default()
+    }
+
+    /// Returns the isolated `ArrowMemoryStore` attached to this agent, if any.
+    fn memory_store(&self) -> Option<std::sync::Arc<ArrowMemoryStore>> {
+        None
+    }
+
+    /// Persists this agent's manifest (`<uri>/agent.json`) and memory (`<uri>/memory.arrow`).
+    async fn save(&self) -> Result<URI> {
+        Ok(self.uri().clone())
+    }
 
     /// Processes a user input turn and returns an `AgentResponse`.
     async fn respond(&self, user_input: &str) -> Result<AgentResponse>;

@@ -1,9 +1,11 @@
 //! # Yggdryl Core
 //!
-//! Pure-Rust core library providing generic identifiers (`URI`, `URL`, `URN`, `Arn`),
-//! hardware auto-adaptation (`hardware`), optimized caching (`cache`), HuggingFace (`hf`)
-//! and AWS (`aws`) providers, tiered DRAM & Arrow IPC AI memory (`memory`),
-//! local/cloud `engine`, `model`, `llm`, and autonomous self-improving `agent`.
+//! Pure-Rust core library built on a clean 3-layer AI architecture:
+//! - **`Model`** (`model`): pure binary source models (raw HuggingFace/S3/Bedrock or rewritten/shrunk local GGUF).
+//! - **`Agent`** (`agent`): URI-addressed unified middleware (sessions ARE agents; every model gets a default
+//!   agent; agents can be copied/forked/templated with prebuilt Arrow IPC memory and contain recursive
+//!   nested inner `Agent`s with full CRUD, routing, `@A2A` messaging, `SelfCritic`, and self-improvement).
+//! - **`Engine`** (`engine`): live auto-adaptive inference runtime across local CPU/GPU/cache and AWS cloud.
 
 pub mod agent;
 pub mod aws;
@@ -22,8 +24,8 @@ pub mod uri;
 use std::sync::{Arc, RwLock};
 
 use crate::agent::{
-    Agent, CacheStatsTool, CalculatorTool, ListDirTool, MoeRouter, PROJECT_MODEL_ID, ReadFileTool,
-    SelfImprover, SystemInfoTool,
+    Agent, AgentManager, BaseTool, CacheStatsTool, CalculatorTool, ListDirTool, MoeRouter,
+    PROJECT_MODEL_ID, ReadFileTool, ReflectionHub, SelfImprover, SystemInfoTool,
 };
 use crate::aws::{AwsEngine, AwsSource};
 use crate::cache::{BaseCache, DiskCache, ResponseCache};
@@ -32,12 +34,12 @@ use crate::engine::{BaseEngine, Engine, LocalEngine};
 use crate::error::Result;
 use crate::hardware::{BaseHardwareProbe, Scheduler, SystemProbe};
 use crate::hf::HfSource;
-use crate::llm::{BaseLlm, Llm};
+use crate::llm::Llm;
 use crate::memory::{ArrowMemoryStore, DramPool};
 use crate::model::ModelRegistry;
 use crate::source::{BaseSource, ProgressCallback, SourceRouter};
 
-/// Pre-wired `Runtime` assembling all core Yggdryl subsystems from a unified `Config`.
+/// Pre-wired `Runtime` assembling the unified Engine / Agents / Models core from `Config`.
 pub struct Runtime {
     /// Live mutable configuration shared across runtime & CLI (`/config`).
     pub config: Arc<RwLock<Config>>,
@@ -47,13 +49,15 @@ pub struct Runtime {
     pub cache: Arc<dyn BaseCache>,
     /// Scalable auto-spilling GPU/RAM/Disk DRAM pool (`.cache/yggdryl/dram`).
     pub dram: Arc<DramPool>,
-    /// Apache Arrow IPC categorized context & AI memory store (`.cache/yggdryl/ai`).
+    /// Global/shared Apache Arrow IPC AI memory store (`.cache/yggdryl/ai`).
     pub memory: Arc<ArrowMemoryStore>,
-    /// Mixture-of-Experts semantic router.
+    /// Mixture-of-Experts semantic telemetry router.
     pub moe: Arc<MoeRouter>,
-    /// Self-improvement & runnable GGUF rewrite/shrinking/project fine-tuning engine.
+    /// Centralized shared streaming reflection & statistics hub.
+    pub hub: Arc<ReflectionHub>,
+    /// Self-improvement, runnable GGUF rewrite/shrinking & benchmarking engine.
     pub improver: Arc<SelfImprover>,
-    /// Model registry containing `hf`, `aws`, and discovered local fine-tuned models.
+    /// Binary `Model` registry (`hf`, `aws`, and discovered rewritten local models).
     pub registry: Arc<ModelRegistry>,
     /// Composite source router (`hf` primary, `aws` secondary).
     pub source: Arc<SourceRouter>,
@@ -61,7 +65,10 @@ pub struct Runtime {
     pub engine: Arc<Engine>,
     /// Generic conversational `Llm`.
     pub llm: Arc<Llm>,
-    /// Generic autonomous `Agent` with built-in tools, Arrow IPC memory, and MoE router.
+    /// Unified centralized `AgentManager` (default model agents, custom/session agents,
+    /// templates, fork/copy, nested inner-agent CRUD, `@A2A` delegation, consolidation & GC).
+    pub agents: Arc<AgentManager>,
+    /// Currently active `Agent` handle (`agents.active()`).
     pub agent: Arc<Agent>,
 }
 
@@ -90,7 +97,9 @@ impl Runtime {
             config.memory.clone(),
             Some(Arc::clone(&dram)),
         )?);
+
         let moe = Arc::new(MoeRouter::with_defaults());
+        let hub = Arc::new(ReflectionHub::default());
 
         let hf_source: Arc<dyn BaseSource> =
             Arc::new(HfSource::new(config.hf.clone(), Arc::clone(&cache))?);
@@ -117,7 +126,6 @@ impl Runtime {
         };
         config.default_model = active_model_id.clone();
 
-        // If the selected model carries a pre-integrated project system prompt in its manifest/GGUF, use it.
         let effective_system_prompt = SelfImprover::load_manifest(&active_model_id)
             .and_then(|m| m.project_system_prompt)
             .unwrap_or_else(|| config.system_prompt.clone());
@@ -148,23 +156,32 @@ impl Runtime {
             &active_model_id,
         )?);
 
-        let agent = Arc::new(
-            Agent::new(
-                "yggdryl",
-                Arc::clone(&llm) as Arc<dyn BaseLlm>,
-                effective_system_prompt,
-                budget.recommended_context_tokens,
-            )
-            .with_generation_config(config.generation.clone())
-            .with_memory(Arc::clone(&memory))
-            .with_dram(Arc::clone(&dram))
-            .with_moe(Arc::clone(&moe))
-            .with_tool(Arc::new(SystemInfoTool::new(Arc::clone(&probe))))
-            .with_tool(Arc::new(CacheStatsTool::new(Arc::clone(&cache))))
-            .with_tool(Arc::new(CalculatorTool))
-            .with_tool(Arc::new(ListDirTool))
-            .with_tool(Arc::new(ReadFileTool::default())),
-        );
+        let default_tools: Vec<Arc<dyn BaseTool>> = vec![
+            Arc::new(SystemInfoTool::new(Arc::clone(&probe))),
+            Arc::new(CacheStatsTool::new(Arc::clone(&cache))),
+            Arc::new(CalculatorTool),
+            Arc::new(ListDirTool),
+            Arc::new(ReadFileTool::default()),
+        ];
+
+        let agents = Arc::new(AgentManager::open(
+            AgentManager::default_root_uri(),
+            Arc::clone(&engine) as Arc<dyn BaseEngine>,
+            Arc::clone(&registry),
+            Arc::clone(&probe),
+            Arc::clone(&dram),
+            Arc::clone(&moe),
+            Arc::clone(&improver),
+            Arc::clone(&source),
+            Arc::clone(&hub),
+            config.memory.clone(),
+            config.generation.clone(),
+            effective_system_prompt,
+            budget.recommended_context_tokens,
+            default_tools,
+            &active_model_id,
+        )?);
+        let agent = agents.active();
 
         Ok(Self {
             config: Arc::new(RwLock::new(config)),
@@ -173,11 +190,13 @@ impl Runtime {
             dram,
             memory,
             moe,
+            hub,
             improver,
             registry,
             source,
             engine,
             llm,
+            agents,
             agent,
         })
     }
@@ -186,9 +205,15 @@ impl Runtime {
 /// Commonly used traits, identifiers, and core concrete types.
 pub mod prelude {
     pub use crate::agent::{
-        Agent, BaseAgent, BaseTool, ExpertDecision, ExpertProfile, MoeRouter, PROJECT_MODEL_ID,
-        QuantBits, RefinedModelManifest, RefinementConfig, RefinementPreset, RefinementReport,
-        SelfImprover, YggdrylProjectProfile,
+        A2AMessage, A2AOp, Agent, AgentChildSummary, AgentChildUpdate, AgentGcReport, AgentKind,
+        AgentManager, AgentManifest, AgentMode, AgentProfile, AgentRoute, AgentSummary, BaseAgent,
+        BaseTool, BenchmarkCase, BenchmarkReport, ConsolidationReport, DEFAULT_AGENT_IDLE_TTL_SECS,
+        DEFAULT_MAX_CUSTOM_AGENTS, DelegationResult, ExpertDecision, ExpertProfile,
+        HierarchyOptimizationReport, InputAssessment, ModelBenchmarkRow, MoeRouter,
+        OptimizedPrompt, PROJECT_MODEL_ID, PromptOptimizer, QuantBits, RefinedModelManifest,
+        RefinedTensor, RefinementConfig, RefinementPreset, RefinementReport, ReflectionEvent,
+        ReflectionHub, ReflectionKind, ResultCheck, SelfCritic, SelfImprover,
+        YggdrylProjectProfile,
     };
     pub use crate::aws::{Ari, Arl, Arn, AwsBackend, AwsConfig, AwsEngine, AwsSource};
     pub use crate::cache::{BaseCache, CacheKey, DiskCache, ResponseCache};
@@ -199,7 +224,7 @@ pub mod prelude {
         BackendSnapshot, BaseHardwareProbe, Placement, Scheduler, StaticProbe, SystemProbe,
     };
     pub use crate::hf::{HfConfig, HfSource};
-    pub use crate::llm::{BaseLlm, GenerationConfig, Llm};
+    pub use crate::llm::{BaseLlm, GenerationConfig, Llm, ModelPricing, SessionStats};
     pub use crate::memory::{
         ArrowMemoryConfig, ArrowMemoryStore, ContextCategory, DramConfig, DramPool, MemoryTier,
     };

@@ -1,4 +1,5 @@
-//! Model abstraction (`BaseModel`), metadata enums, concrete `Model`, curated presets, and `ModelRegistry`.
+//! Model abstraction (`BaseModel`), metadata enums, concrete `Model` (raw or rewritten binary source),
+//! curated presets, and `ModelRegistry`.
 
 pub mod registry;
 

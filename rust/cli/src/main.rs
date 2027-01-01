@@ -118,6 +118,12 @@ async fn run() -> Result<()> {
     });
 
     let runtime = Runtime::build(config, Some(progress.clone()))?;
+    if let Some(agent_query) = cli.agent.as_deref() {
+        runtime.agents.set_active(agent_query)?;
+    }
+    if cli.auto {
+        runtime.agents.set_mode(yggdryl::agent::AgentMode::Autonomous);
+    }
 
     match cli.command.unwrap_or(Commands::Chat) {
         Commands::Chat => {
@@ -131,10 +137,11 @@ async fn run() -> Result<()> {
             max_tokens,
             temperature,
         } => {
+            let active = runtime.agents.active();
             let mut gen_cfg = GenerationConfig::default();
             gen_cfg.max_tokens = max_tokens;
             gen_cfg.temperature = temperature;
-            runtime.agent.set_generation_config(gen_cfg);
+            active.set_generation_config(gen_cfg);
 
             let spinner = Spinner::start("Thinking...", theme.color);
             let spin_flag = spinner.flag();
@@ -153,14 +160,16 @@ async fn run() -> Result<()> {
                     let _ = io::stdout().flush();
                 }
             });
-            let resp = runtime.agent.respond_stream(&prompt, cb).await?;
+            let resp = active.respond_stream(&prompt, cb).await?;
+            let _ = active.save().await;
             spinner.stop();
             if !streamed_any.load(Ordering::Relaxed) && !resp.content.is_empty() {
                 print!("{}", resp.content);
             }
             println!();
             let footer = format!(
-                "[{} · {} · {}+{} tok · {}{}]",
+                "[{} · {} · {} · {}+{} tok · {}{}]",
+                active.name(),
                 resp.model_id,
                 resp.target,
                 resp.usage.prompt_tokens,
@@ -169,6 +178,37 @@ async fn run() -> Result<()> {
                 if resp.cached { " · cached" } else { "" }
             );
             eprintln!("{}", theme.dim(&footer));
+        }
+        Commands::Agents => {
+            let out = Shell::from_runtime(runtime)
+                .with_theme(theme)
+                .handle_line("/agents", None)
+                .await?;
+            println!("{}", out.text);
+        }
+        Commands::Agent { args } => {
+            let shell = Shell::from_runtime(runtime).with_theme(theme);
+            let cmd = if args.is_empty() {
+                "/agent".to_string()
+            } else {
+                format!("/agent {}", args.join(" "))
+            };
+            let out = shell.handle_line(&cmd, None).await?;
+            println!("{}", out.text);
+        }
+        Commands::Benchmark {
+            base_model,
+            refined_model,
+        } => {
+            let spinner = Spinner::start(
+                format!("Benchmarking '{base_model}' vs '{refined_model}'..."),
+                theme.color,
+            );
+            let shell = Shell::from_runtime(runtime).with_theme(theme);
+            let cmd = format!("/benchmark {base_model} {refined_model}");
+            let out = shell.handle_line(&cmd, None).await?;
+            spinner.stop();
+            println!("{}", out.text);
         }
         Commands::Finetune {
             base_model,

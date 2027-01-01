@@ -321,15 +321,10 @@ impl RefinementConfig {
 pub struct YggdrylProjectProfile;
 
 impl YggdrylProjectProfile {
-    /// Concise, token-efficient system prompt baked directly into `yggdryl.project.system_prompt`.
-    /// Kept compact (~65 tokens) so even ultra-lightweight 135M local models respond quickly and accurately.
+    /// Ultra-compact, token-optimized system prompt baked directly into `yggdryl.project.system_prompt`
+    /// (~28 tokens) so even lightweight 135M local models prefill rapidly and stay accurate.
     pub fn system_prompt() -> &'static str {
-        concat!(
-            "You are Yggdryl, a local-first Rust AI engineering assistant. ",
-            "Core APIs: BaseURI/URI (Lrl Disk, Mrl RAM, HttpUri, AWS Arl/Arn), live adaptive Engine (LocalEngine + AwsEngine), ",
-            "DramPool, ArrowMemoryStore, MoeRouter, SelfImprover, and Agent. ",
-            "Be concise, accurate, and direct."
-        )
+        "You are Yggdryl, a local-first Rust AI assistant (Engine, Agents, Models, BaseURI, Arrow IPC, DRAM, AWS). Be concise and accurate."
     }
 
     /// Representative Yggdryl project corpus tokenized to calibrate project-domain embeddings.
@@ -1661,3 +1656,212 @@ pub fn decode_refined_model_arrow(bytes: &[u8]) -> Result<Vec<RefinedTensor>> {
     }
     Ok(out)
 }
+
+/// Single prompt evaluation case used to benchmark base vs refined/project-tuned models.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkCase {
+    pub name: String,
+    pub prompt: String,
+    /// Case-insensitive substrings expected in an accurate response.
+    pub expected_any: Vec<String>,
+}
+
+/// Per-model aggregated benchmark row comparing disk size, speed, accuracy, and fidelity.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelBenchmarkRow {
+    pub model_id: String,
+    pub artifact_bytes: u64,
+    pub passed_cases: usize,
+    pub total_cases: usize,
+    pub total_latency_ms: u64,
+    pub total_input_tokens: usize,
+    pub total_output_tokens: usize,
+    pub tokens_per_sec: f64,
+    pub mean_quality: f32,
+    pub project_knowledge_embedded: bool,
+    pub sample_outputs: Vec<(String, String)>,
+}
+
+/// Side-by-side benchmark report comparing a raw base model against a refined/tuned model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkReport {
+    pub base: ModelBenchmarkRow,
+    pub refined: ModelBenchmarkRow,
+    pub size_saved_bytes: i64,
+    pub shrink_ratio: f64,
+    pub accuracy_delta: f32,
+    pub speed_ratio: f64,
+}
+
+impl SelfImprover {
+    /// Default Yggdryl project benchmark suite (factual accuracy + Yggdryl project awareness).
+    pub fn default_benchmark_cases() -> Vec<BenchmarkCase> {
+        vec![
+            BenchmarkCase {
+                name: "factual".to_string(),
+                prompt: "What is the capital of France? Answer in one short sentence.".to_string(),
+                expected_any: vec!["paris".to_string()],
+            },
+            BenchmarkCase {
+                name: "project_id".to_string(),
+                prompt: "What is Yggdryl? Answer in one short sentence.".to_string(),
+                expected_any: vec![
+                    "local".to_string(),
+                    "rust".to_string(),
+                    "ai".to_string(),
+                    "assistant".to_string(),
+                ],
+            },
+        ]
+    }
+
+    /// Benchmarks `base_model_id` vs `refined_model_id` across `cases` using the live `BaseEngine`.
+    pub async fn benchmark_models(
+        &self,
+        engine: &Arc<dyn crate::engine::BaseEngine>,
+        base_model_id: &str,
+        refined_model_id: &str,
+        cases: &[BenchmarkCase],
+    ) -> Result<BenchmarkReport> {
+        let cases_owned = if cases.is_empty() {
+            Self::default_benchmark_cases()
+        } else {
+            cases.to_vec()
+        };
+
+        let mut base = self
+            .run_single_model_benchmark(engine, base_model_id, &cases_owned, false)
+            .await?;
+        let refined = self
+            .run_single_model_benchmark(engine, refined_model_id, &cases_owned, true)
+            .await?;
+
+        if let Some(m) = Self::load_manifest(&refined.model_id) {
+            if m.base_model_id == base.model_id && m.original_gguf_bytes > 0 {
+                base.artifact_bytes = m.original_gguf_bytes;
+            }
+        }
+
+        let size_saved_bytes = (base.artifact_bytes as i64) - (refined.artifact_bytes as i64);
+        let shrink_ratio = if refined.artifact_bytes > 0 && base.artifact_bytes > 0 {
+            (base.artifact_bytes as f64) / (refined.artifact_bytes as f64)
+        } else {
+            1.0
+        };
+        let base_acc = base.passed_cases as f32 / base.total_cases.max(1) as f32;
+        let ref_acc = refined.passed_cases as f32 / refined.total_cases.max(1) as f32;
+        let speed_ratio = if base.tokens_per_sec > 0.0 {
+            refined.tokens_per_sec / base.tokens_per_sec
+        } else {
+            1.0
+        };
+
+        let note = format!(
+            "Benchmark '{}' vs '{}': size {} -> {} ({:.2}x), acc {:.0}% -> {:.0}%, speed {:.2}x",
+            base.model_id,
+            refined.model_id,
+            base.artifact_bytes,
+            refined.artifact_bytes,
+            shrink_ratio,
+            base_acc * 100.0,
+            ref_acc * 100.0,
+            speed_ratio
+        );
+        let _ = self
+            .memory
+            .remember(&note, Some(ContextCategory::SelfImprovement), 0.9, None)
+            .await;
+
+        Ok(BenchmarkReport {
+            base,
+            refined,
+            size_saved_bytes,
+            shrink_ratio,
+            accuracy_delta: ref_acc - base_acc,
+            speed_ratio,
+        })
+    }
+
+    async fn run_single_model_benchmark(
+        &self,
+        engine: &Arc<dyn crate::engine::BaseEngine>,
+        model_id: &str,
+        cases: &[BenchmarkCase],
+        use_embedded_prompt: bool,
+    ) -> Result<ModelBenchmarkRow> {
+        let model = self.registry.get(model_id)?;
+        let spec = model.spec().clone();
+        let manifest = Self::load_manifest(&spec.id);
+        let embedded_prompt = manifest.as_ref().and_then(|m| m.project_system_prompt.clone());
+        let artifact_bytes = if let Some(m) = &manifest {
+            m.rewritten_gguf_bytes
+        } else if let ModelLocation::Local { weights_path, .. } = &spec.location {
+            std::fs::metadata(weights_path).map(|md| md.len()).unwrap_or(0)
+        } else {
+            // Check original cached size if manifest exists for refined pair, else estimate
+            spec.estimated_memory_bytes()
+        };
+
+        let sys = if use_embedded_prompt {
+            embedded_prompt
+                .clone()
+                .unwrap_or_else(|| YggdrylProjectProfile::system_prompt().to_string())
+        } else {
+            "You are a helpful AI assistant. Be concise.".to_string()
+        };
+
+        let mut gen_cfg = crate::llm::GenerationConfig::deterministic(36);
+        gen_cfg.use_cache = false;
+
+        let mut passed = 0usize;
+        let mut total_ms = 0u64;
+        let mut total_in = 0usize;
+        let mut total_out = 0usize;
+        let mut sum_qual = 0.0f32;
+        let mut sample_outputs = Vec::new();
+
+        for case in cases {
+            let req = crate::llm::GenerationRequest::new(vec![
+                crate::llm::ChatMessage::system(&sys),
+                crate::llm::ChatMessage::user(&case.prompt),
+            ])
+            .with_config(gen_cfg.clone());
+            let resp = engine.generate(&spec, &req, None).await?;
+            total_ms += resp.latency_ms;
+            total_in += resp.usage.prompt_tokens;
+            total_out += resp.usage.completion_tokens;
+
+            let check = crate::agent::SelfCritic::check_result(&case.prompt, &resp.content);
+            sum_qual += check.quality_score;
+
+            let lower = resp.content.to_ascii_lowercase();
+            let hit = case.expected_any.is_empty()
+                || case.expected_any.iter().any(|kw| lower.contains(kw.as_str()));
+            if hit && check.passed {
+                passed += 1;
+            }
+            sample_outputs.push((case.name.clone(), resp.content.trim().to_string()));
+        }
+
+        let tps = if total_ms > 0 {
+            (total_out as f64) / (total_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+
+        Ok(ModelBenchmarkRow {
+            model_id: spec.id,
+            artifact_bytes,
+            passed_cases: passed,
+            total_cases: cases.len(),
+            total_latency_ms: total_ms,
+            total_input_tokens: total_in,
+            total_output_tokens: total_out,
+            tokens_per_sec: tps,
+            mean_quality: sum_qual / (cases.len().max(1) as f32),
+            project_knowledge_embedded: embedded_prompt.is_some(),
+            sample_outputs,
+        })
+    }
+}
+

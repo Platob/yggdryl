@@ -52,9 +52,9 @@ Every contribution to **Yggdryl** must follow these foundational rules:
     │   │   ├── url.rs             # `BaseURL`, `URL` (`Lrl | Mrl | Arl | Http`)
     │   │   └── urn.rs             # `BaseURN`, `URN` (`Lrn | Mrn | Arn | Rfc`), `RfcUrn`
     │   ├── memory/                # Scalable tiered DRAM + Apache Arrow IPC AI memory
-    │   │   ├── mod.rs             # `.cache/yggdryl/{ai,dram}`, `ContextCategory`, `classify_context`, embeddings
+    │   │   ├── mod.rs             # `.cache/yggdryl/{ai,dram,agents}`, `ContextCategory`, `classify_context`, embeddings
     │   │   ├── dram.rs            # `DramPool` (GPU/RAM/CPU/Disk auto-spilling, mmap, dedicated GC)
-    │   │   └── arrow_store.rs     # `ArrowMemoryStore` (Arrow IPC caching, similarity recall, async auto-compaction)
+    │   │   └── arrow_store.rs     # `ArrowMemoryStore` (URI-backed Arrow IPC caching, copy_to_uri, similarity recall, async auto-compaction)
     │   ├── aws/                   # Dedicated AWS provider module
     │   │   ├── mod.rs
     │   │   ├── uri.rs             # `Ari`, `Arn`, `Arl` (AWS identifiers + SigV4 streaming byte I/O)
@@ -69,11 +69,11 @@ Every contribution to **Yggdryl** must follow these foundational rules:
     │   ├── hardware/              # `BaseHardwareProbe`, `SystemProbe`, `StaticProbe`, live `Scheduler`
     │   ├── cache/                 # `BaseCache`, `CacheKey = URI`, `DiskCache`, `ResponseCache`
     │   ├── source/                # `BaseSource`, `SourceKind`, `SourceRouter`
-    │   ├── model/                 # `BaseModel`, `ModelSpec`, `ModelLocation`, `Model`, `ModelPresets`, `ModelRegistry`
-    │   ├── llm/                   # `BaseLlm`, chat/generation types, `format_prompt`, `Llm`
+    │   ├── model/                 # Pure binary source `BaseModel`, `ModelSpec`, `ModelLocation`, `Model` (raw or rewritten), `ModelPresets`, `ModelRegistry`
+    │   ├── llm/                   # `BaseLlm`, chat/generation types, `format_prompt`, `Llm`, `SessionStats` & `ModelPricing` (`stats.rs`)
     │   ├── engine/                # `BaseEngine`, `LocalEngine` (Candle), `AwsEngine`, live adaptive `Engine`
-    │   └── agent/                 # `BaseAgent`, `BaseTool`, `Agent`, `MoeRouter`, `SelfImprover`, built-in safe tools
-    ├── tests/                     # Isolated core tests per domain + real light-model E2E test
+    │   └── agent/                 # Unified URI-addressed recursive `Agent` middleware (`agent.rs`, `manager.rs`, `critic.rs`, `protocol.rs`, `moe.rs`, `self_improve.rs`, `tools.rs`)
+    ├── tests/                     # Isolated core tests per domain + unified agent tests + live light-model E2E test
     └── cli/                       # Isolated CLI crate (`yggdryl-cli` -> `yggdryl` binary)
         ├── Cargo.toml
         ├── src/
@@ -82,7 +82,7 @@ Every contribution to **Yggdryl** must follow these foundational rules:
         │   ├── commands.rs
         │   ├── helper.rs          # Interactive Tab completion, inline ghost hints, highlighting & multi-line validation
         │   ├── style.rs           # Zero-dependency ANSI `Theme`, progress bars & TTY `Spinner`
-        │   ├── shell.rs
+        │   ├── shell.rs           # Unified Agent-first shell (`/agents`, `/agent`, `/auto`, `/stats`, `/reflections`, `/consolidate`, `/benchmark`)
         │   └── main.rs
         └── tests/
             └── shell_tests.rs

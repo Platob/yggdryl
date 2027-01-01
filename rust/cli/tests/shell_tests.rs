@@ -264,7 +264,7 @@ async fn shell_executes_slash_commands_guided_flows_and_chat_turns() {
 
     // 1-based numbered model switching (`/model 1`)
     let num_switch = shell.handle_line("/model 1", None).await.expect("model 1");
-    assert!(num_switch.text.contains("Switched active model"));
+    assert!(num_switch.text.contains("Switched model for agent"));
 
     // `/undo` removes the last turn cleanly
     let undone = shell.handle_line("/undo", None).await.expect("undo");
@@ -277,4 +277,161 @@ async fn shell_executes_slash_commands_guided_flows_and_chat_turns() {
 
     let exit = shell.handle_line("/exit", None).await.expect("exit");
     assert!(exit.should_exit);
+}
+
+#[tokio::test]
+async fn shell_supports_unified_agents_fork_templates_nested_child_crud_auto_stats_and_reflections() {
+    // Parser coverage for unified Agent-first commands
+    assert_eq!(parse_command("/agents"), Some(ShellCommand::Agents));
+    assert_eq!(
+        parse_command("/agent fork my-branch"),
+        Some(ShellCommand::Agent(Some("fork my-branch".to_string())))
+    );
+    assert_eq!(
+        parse_command("/use smollm2-135m-q4"),
+        Some(ShellCommand::Agent(Some("smollm2-135m-q4".to_string())))
+    );
+    assert_eq!(
+        parse_command("/agent route Fix BaseURI hash"),
+        Some(ShellCommand::Agent(Some(
+            "route Fix BaseURI hash".to_string()
+        )))
+    );
+    assert_eq!(
+        parse_command("/auto on"),
+        Some(ShellCommand::Auto(Some("on".to_string())))
+    );
+    assert_eq!(parse_command("/stats"), Some(ShellCommand::Stats));
+    assert_eq!(
+        parse_command("/reflections 5"),
+        Some(ShellCommand::Reflections(Some(5)))
+    );
+    assert_eq!(
+        parse_command("/consolidate smollm2-135m-q4"),
+        Some(ShellCommand::Consolidate(Some(
+            "smollm2-135m-q4".to_string()
+        )))
+    );
+    assert_eq!(
+        parse_command("/benchmark smollm2-135m-q4 yggdryl-local-q4"),
+        Some(ShellCommand::Benchmark {
+            base_model: Some("smollm2-135m-q4".to_string()),
+            refined_model: Some("yggdryl-local-q4".to_string()),
+        })
+    );
+
+    // Tab completion coverage
+    let registry = Arc::new(ModelRegistry::with_presets());
+    let helper = ShellHelper::new(registry, false);
+    let history = DefaultHistory::new();
+    let ctx = Context::new(&history);
+    let (_, ag_pairs) = helper.complete("/agent f", 8, &ctx).expect("complete /agent f");
+    assert!(ag_pairs.iter().any(|p| p.replacement == "fork"));
+    let (_, ch_pairs) = helper
+        .complete("/agent child c", 14, &ctx)
+        .expect("complete /agent child c");
+    assert!(ch_pairs.iter().any(|p| p.replacement == "create"));
+    let (_, auto_pairs) = helper.complete("/auto o", 7, &ctx).expect("complete /auto");
+    assert!(auto_pairs.iter().any(|p| p.replacement == "on"));
+
+    // Live Runtime-backed shell flow using an isolated temp cache root
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = yggdryl::config::Config::default();
+    cfg.cache.root_dir = tmp.path().to_path_buf();
+    let runtime = yggdryl::Runtime::build(cfg, None).expect("runtime");
+    let shell = Shell::from_runtime(runtime).with_theme(yggdryl_cli::Theme::plain());
+
+    // Every model has a default Agent listed by `/agents`
+    let list = shell.handle_line("/agents", None).await.expect("agents");
+    assert!(list.text.contains("Unified Agents"));
+    assert!(list.text.contains("smollm2-135m-q4"));
+
+    // Active agent exposes its generic URI location & name
+    let info = shell.handle_line("/agent", None).await.expect("agent info");
+    assert!(info.text.contains("Active Unified Agent"));
+    assert!(info.text.contains("file://"));
+
+    // Toggle /auto on -> prompt badge reflects AUTO
+    let auto_on = shell.handle_line("/auto on", None).await.expect("auto on");
+    assert!(auto_on.text.contains("Autonomous mode ENABLED"));
+    assert!(shell.prompt_string().await.contains("AUTO"));
+    let auto_off = shell.handle_line("/auto off", None).await.expect("auto off");
+    assert!(auto_off.text.contains("Guided mode ENABLED"));
+
+    // Inspect recursive nested inner-agent tree, route, CRUD & optimize
+    let tree = shell.handle_line("/agent tree", None).await.expect("tree");
+    assert!(tree.text.contains("Recursive Nested Agent Tree"));
+    assert!(tree.text.contains("rust_uri"));
+
+    let route = shell
+        .handle_line("/agent route Fix BaseURI hash", None)
+        .await
+        .expect("route");
+    assert!(route.text.contains("rust_uri"));
+    assert!(route.text.contains("coding -> rust_uri"));
+
+    let child_create = shell
+        .handle_line("/agent child create sql_bot coding sql parquet", None)
+        .await
+        .expect("child create");
+    assert!(child_create.text.contains("Created nested inner agent"));
+    let child_upd = shell
+        .handle_line("/agent child update sql_bot topic Arrow SQL Specialist", None)
+        .await
+        .expect("child update");
+    assert!(child_upd.text.contains("Arrow SQL Specialist"));
+    let child_del = shell
+        .handle_line("/agent child delete sql_bot", None)
+        .await
+        .expect("child delete");
+    assert!(child_del.text.contains("Deleted nested inner agent"));
+
+    let opt = shell
+        .handle_line("/agent optimize", None)
+        .await
+        .expect("optimize");
+    assert!(opt.text.contains("Optimization Complete"));
+
+    // Create, template, fork, replicate & delete custom agents
+    let custom_dir = tmp.path().join("my-custom-agent");
+    let created = shell
+        .handle_line(&format!("/agent new {}", custom_dir.display()), None)
+        .await
+        .expect("agent new");
+    assert!(created.text.contains("my-custom-agent"));
+
+    let tpl = shell
+        .handle_line("/agent template rust-tpl", None)
+        .await
+        .expect("template");
+    assert!(tpl.text.contains("reusable template agent"));
+
+    let forked = shell
+        .handle_line("/agent fork rust-branch rust-tpl", None)
+        .await
+        .expect("fork");
+    assert!(forked.text.contains("Forked & activated agent"));
+
+    let rep = shell
+        .handle_line("/agent replicate", None)
+        .await
+        .expect("replicate");
+    assert!(rep.text.contains("Self-replicated agent"));
+
+    let refs = shell
+        .handle_line("/reflections 10", None)
+        .await
+        .expect("reflections");
+    assert!(refs.text.contains("@A2A|1|REP|"));
+
+    let stats = shell.handle_line("/stats", None).await.expect("stats");
+    assert!(stats.text.contains("Sim Haiku"));
+    assert!(stats.text.contains("Sim Sonnet"));
+
+    // Clean up custom test agents so user's ~/.cache/yggdryl/agents stays spotless!
+    let _ = shell.handle_line("/agent smollm2-135m-q4", None).await;
+    let _ = shell.handle_line("/agent delete my-custom-agent", None).await;
+    let _ = shell.handle_line("/agent delete rust-branch-r1", None).await;
+    let _ = shell.handle_line("/agent delete rust-branch", None).await;
+    let _ = shell.handle_line("/agent delete rust-tpl", None).await;
 }

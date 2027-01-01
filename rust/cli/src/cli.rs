@@ -11,6 +11,10 @@ use clap::{Parser, Subcommand};
     after_help = "Quick start:\n  yggdryl                     Launch the interactive guided shell (Tab autocompletes)\n  yggdryl finetune --save     Build, shrink & activate pre-integrated yggdryl-local-q4 model\n  yggdryl doctor              Check hardware, local cache, AI memory, DRAM & cloud readiness\n  yggdryl config              Inspect or edit unified core Config (~/.cache/yggdryl/config.json)\n  yggdryl ask \"hello\"         Run a single streamed prompt non-interactively\n  echo \"/status\" | yggdryl    Pipe prompts or slash commands cleanly"
 )]
 pub struct Cli {
+    /// Active agent name, `#`, or folder `URI` (default: auto-resumes last active agent or project-tuned model agent).
+    #[arg(short, long, global = true)]
+    pub agent: Option<String>,
+
     /// Model ID to use (e.g. `yggdryl-local-q4`, `smollm2-135m-q4`, `qwen2.5-0.5b-q4`, `aws-claude-haiku`).
     #[arg(short, long, global = true)]
     pub model: Option<String>,
@@ -26,6 +30,10 @@ pub struct Cli {
     /// Disable ANSI color & spinner styling (also honors `NO_COLOR`).
     #[arg(long, global = true)]
     pub no_color: bool,
+
+    /// Start in Autonomous mode (self-improving without user confirmation except critical errors).
+    #[arg(long, global = true)]
+    pub auto: bool,
 
     /// Subcommand to execute (defaults to launching the interactive shell).
     #[command(subcommand)]
@@ -48,6 +56,25 @@ pub enum Commands {
         /// Sampling temperature (`0.0` = deterministic).
         #[arg(long, default_value_t = 0.7)]
         temperature: f64,
+    },
+
+    /// List all agents (custom/forked, templates, tuned & raw default model agents).
+    Agents,
+
+    /// Manage unified URI-addressed agents (`list`, `new`, `fork`, `template`, `tree`, `route`, `child`, `delegate`, `gc`).
+    Agent {
+        /// Agent subcommand tokens.
+        args: Vec<String>,
+    },
+
+    /// Benchmark raw base model vs rewritten project-tuned local model live.
+    Benchmark {
+        /// Base model ID (default: `smollm2-135m-q4`).
+        #[arg(default_value = "smollm2-135m-q4")]
+        base_model: String,
+        /// Refined/project-tuned model ID (default: `yggdryl-local-q4`).
+        #[arg(default_value = "yggdryl-local-q4")]
+        refined_model: String,
     },
 
     /// Build, rewrite, shrink & pre-integrate the Yggdryl project-optimized local GGUF model.

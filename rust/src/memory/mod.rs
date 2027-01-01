@@ -1,6 +1,6 @@
 //! Managed tiered memory (`DramPool` with GPU/RAM/CPU/Disk auto-spilling, mmap & GC)
 //! and Apache Arrow IPC columnar categorized context memory (`ArrowMemoryStore`),
-//! rooted under `$HOME/.cache/yggdryl/ai` and `$HOME/.cache/yggdryl/dram`.
+//! rooted under `$HOME/.cache/yggdryl/{ai,dram,agents}`.
 
 pub mod arrow_store;
 pub mod dram;
@@ -37,6 +37,11 @@ pub fn yggdryl_home_cache_root() -> PathBuf {
 /// Returns the home-rooted AI memory & self-improvement directory (`.cache/yggdryl/ai`).
 pub fn yggdryl_ai_dir() -> PathBuf {
     yggdryl_home_cache_root().join("ai")
+}
+
+/// Returns the home-rooted unified Agent storage root (`.cache/yggdryl/agents`).
+pub fn yggdryl_agents_dir() -> PathBuf {
+    yggdryl_home_cache_root().join("agents")
 }
 
 /// Returns the home-rooted spilled disk-DRAM directory (`.cache/yggdryl/dram`).

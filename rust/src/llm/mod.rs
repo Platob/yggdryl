@@ -1,6 +1,7 @@
 //! LLM abstraction (`BaseLlm`), chat/generation types, prompt formatting, and concrete `Llm`.
 
 pub mod prompt;
+pub mod stats;
 
 use std::sync::{Arc, RwLock};
 
@@ -12,6 +13,7 @@ use crate::error::{Error, Result};
 use crate::model::{ModelPresets, ModelRegistry, ModelSpec};
 
 pub use prompt::format_prompt;
+pub use stats::{ModelPricing, SessionStats};
 
 /// Conversational role in a chat prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
