@@ -47,6 +47,24 @@ pub trait BaseURN: BaseURI {
 
     /// Resolves this logical name into a concrete callable `URL` (`Lrl`, `Mrl`, or `Arl`) when supported.
     fn resolve_url(&self) -> Result<URL>;
+
+    /// Best-effort creation for this `BaseURN`: resolves to a concrete `URL` and creates it
+    /// when supported, or returns `Ok(false)` gracefully for purely logical names.
+    async fn create_urn(&self) -> Result<bool> {
+        match self.resolve_url() {
+            Ok(url) => url.create().await,
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Best-effort deletion for this `BaseURN`: resolves to a concrete `URL` and deletes it
+    /// when supported, or returns `Ok(false)` gracefully for purely logical names.
+    async fn delete_urn(&self) -> Result<bool> {
+        match self.resolve_url() {
+            Ok(url) => url.delete().await,
+            Err(_) => Ok(false),
+        }
+    }
 }
 
 /// RFC 8141 Uniform Resource Name (`urn:<nid>:<nss>[?+<r>][?=<q>][#<f>]`).
@@ -66,10 +84,10 @@ pub struct RfcUrn {
 }
 
 impl RfcUrn {
-    /// Constructs a validated `RfcUrn`.
+    /// Constructs a normalized `RfcUrn` (permissively trims whitespace and lowercases `nid`).
     pub fn new(nid: impl Into<String>, nss: impl Into<String>) -> Result<Self> {
-        let nid = nid.into().to_ascii_lowercase();
-        let nss = nss.into();
+        let nid = nid.into().trim().to_ascii_lowercase();
+        let nss = nss.into().trim().to_string();
         if !is_valid_nid(&nid) {
             return Err(Error::Config(format!("invalid URN namespace id '{nid}'")));
         }
@@ -268,6 +286,13 @@ impl BaseURI for RfcUrn {
         Ok(URN::Rfc(self.clone()))
     }
 
+    async fn create(&self) -> Result<bool> {
+        if let Ok(url) = self.resolve_url() {
+            return url.create().await;
+        }
+        Ok(false)
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         if let Ok(url) = self.resolve_url() {
             return url.read_bytes().await;
@@ -297,9 +322,7 @@ impl BaseURI for RfcUrn {
         if let Ok(url) = self.resolve_url() {
             return url.delete().await;
         }
-        Err(Error::Unsupported(format!(
-            "RFC URN '{self}' is a logical name and cannot be deleted directly"
-        )))
+        Ok(false)
     }
 }
 
@@ -559,6 +582,15 @@ impl BaseURI for URN {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(self.clone())
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Lrn(v) => v.create().await,
+            Self::Mrn(v) => v.create().await,
+            Self::Arn(v) => v.create().await,
+            Self::Rfc(v) => v.create().await,
+        }
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {

@@ -132,7 +132,7 @@ impl GenerationConfig {
     /// Deterministic greedy configuration ideal for tests and cache hits.
     pub fn deterministic(max_tokens: usize) -> Self {
         Self {
-            max_tokens,
+            max_tokens: max_tokens.max(1),
             temperature: 0.0,
             top_p: 1.0,
             repeat_penalty: 1.1,
@@ -141,6 +141,29 @@ impl GenerationConfig {
             stop_sequences: vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()],
             use_cache: true,
         }
+    }
+
+    /// Returns a safely clamped copy so permissive incoming caller values never cause NaN or panics.
+    pub fn sanitized(&self) -> Self {
+        let mut out = self.clone();
+        out.max_tokens = out.max_tokens.clamp(1, 32_768);
+        out.temperature = if out.temperature.is_finite() {
+            out.temperature.clamp(0.0, 2.0)
+        } else {
+            0.7
+        };
+        out.top_p = if out.top_p.is_finite() {
+            out.top_p.clamp(0.01, 1.0)
+        } else {
+            0.9
+        };
+        out.repeat_penalty = if out.repeat_penalty.is_finite() {
+            out.repeat_penalty.clamp(0.5, 4.0)
+        } else {
+            1.1
+        };
+        out.repeat_last_n = out.repeat_last_n.min(4096);
+        out
     }
 }
 
@@ -333,16 +356,18 @@ impl BaseLlm for Llm {
         Ok(spec)
     }
 
-    async fn chat(&self, request: GenerationRequest) -> Result<GenerationResponse> {
+    async fn chat(&self, mut request: GenerationRequest) -> Result<GenerationResponse> {
+        request.config = request.config.sanitized();
         let spec = self.resolve_spec(&request)?;
         self.engine.generate(&spec, &request, None).await
     }
 
     async fn chat_stream(
         &self,
-        request: GenerationRequest,
+        mut request: GenerationRequest,
         on_chunk: StreamCallback,
     ) -> Result<GenerationResponse> {
+        request.config = request.config.sanitized();
         let spec = self.resolve_spec(&request)?;
         self.engine.generate(&spec, &request, Some(on_chunk)).await
     }

@@ -42,16 +42,21 @@ impl ModelRegistry {
         }
     }
 
-    /// Looks up a registered model by ID.
+    /// Looks up a registered model by ID (permissively trims whitespace and falls back to case-insensitive match).
     pub fn get(&self, model_id: &str) -> Result<Arc<dyn BaseModel>> {
+        let trimmed = model_id.trim();
         let guard = self
             .models
             .read()
             .map_err(|_| Error::Config("model registry lock poisoned".to_string()))?;
+        if let Some(exact) = guard.get(trimmed) {
+            return Ok(Arc::clone(exact));
+        }
         guard
-            .get(model_id)
-            .cloned()
-            .ok_or_else(|| Error::ModelNotFound(model_id.to_string()))
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
+            .map(|(_, v)| Arc::clone(v))
+            .ok_or_else(|| Error::ModelNotFound(trimmed.to_string()))
     }
 
     /// Returns all registered model specs in deterministic sorted order.

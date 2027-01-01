@@ -355,6 +355,14 @@ impl BaseURI for Arn {
         Ok(URN::Arn(self.clone()))
     }
 
+    async fn create(&self) -> Result<bool> {
+        let cfg = AwsConfig::default();
+        let Ok(arl) = self.to_arl(&cfg.region, cfg.endpoint_override.as_deref()) else {
+            return Ok(false);
+        };
+        arl.create().await
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         let cfg = AwsConfig::default();
         self.to_arl(&cfg.region, cfg.endpoint_override.as_deref())?
@@ -371,16 +379,18 @@ impl BaseURI for Arn {
 
     async fn exists(&self) -> Result<bool> {
         let cfg = AwsConfig::default();
-        self.to_arl(&cfg.region, cfg.endpoint_override.as_deref())?
-            .exists()
-            .await
+        let Ok(arl) = self.to_arl(&cfg.region, cfg.endpoint_override.as_deref()) else {
+            return Ok(false);
+        };
+        arl.exists().await
     }
 
     async fn delete(&self) -> Result<bool> {
         let cfg = AwsConfig::default();
-        self.to_arl(&cfg.region, cfg.endpoint_override.as_deref())?
-            .delete()
-            .await
+        let Ok(arl) = self.to_arl(&cfg.region, cfg.endpoint_override.as_deref()) else {
+            return Ok(false);
+        };
+        arl.delete().await
     }
 }
 
@@ -821,6 +831,20 @@ impl BaseURI for Arl {
         Ok(URN::Arn(self.to_arn()?))
     }
 
+    async fn create(&self) -> Result<bool> {
+        let cfg = AwsConfig::default();
+        if !cfg.is_ready() {
+            return Ok(false);
+        }
+        if self.exists().await.unwrap_or(false) {
+            return Ok(false);
+        }
+        match self.signed_request(reqwest::Method::PUT, &[], &cfg).await {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         let cfg = AwsConfig::default();
         let resp = self.signed_request(reqwest::Method::GET, &[], &cfg).await?;
@@ -849,18 +873,27 @@ impl BaseURI for Arl {
 
     async fn exists(&self) -> Result<bool> {
         let cfg = AwsConfig::default();
-        let resp = self
-            .signed_request(reqwest::Method::HEAD, &[], &cfg)
-            .await?;
-        Ok(resp.status().is_success())
+        if !cfg.is_ready() {
+            return Ok(false);
+        }
+        match self.signed_request(reqwest::Method::HEAD, &[], &cfg).await {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
     }
 
     async fn delete(&self) -> Result<bool> {
         let cfg = AwsConfig::default();
-        let resp = self
+        if !cfg.is_ready() {
+            return Ok(false);
+        }
+        match self
             .signed_request(reqwest::Method::DELETE, &[], &cfg)
-            .await?;
-        Ok(resp.status().is_success())
+            .await
+        {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
     }
 }
 
@@ -1036,6 +1069,13 @@ impl BaseURI for Ari {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Arn(self.to_arn()?))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Arn(a) => a.create().await,
+            Self::Arl(l) => l.create().await,
+        }
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {

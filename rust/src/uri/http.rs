@@ -442,6 +442,24 @@ impl BaseURI for HttpUri {
         Ok(URN::Rfc(self.to_rfc_urn()?))
     }
 
+    async fn create(&self) -> Result<bool> {
+        let Ok(http_url) = self.to_http_url() else {
+            return Ok(false);
+        };
+        if self.exists().await.unwrap_or(false) {
+            return Ok(false);
+        }
+        match reqwest::Client::new()
+            .put(&http_url)
+            .body(Vec::new())
+            .send()
+            .await
+        {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         self.get_with_headers(&[]).await
     }
@@ -463,15 +481,23 @@ impl BaseURI for HttpUri {
     }
 
     async fn exists(&self) -> Result<bool> {
-        let http_url = self.to_http_url()?;
-        let resp = reqwest::Client::new().head(&http_url).send().await?;
-        Ok(resp.status().is_success())
+        let Ok(http_url) = self.to_http_url() else {
+            return Ok(false);
+        };
+        match reqwest::Client::new().head(&http_url).send().await {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
     }
 
     async fn delete(&self) -> Result<bool> {
-        let http_url = self.to_http_url()?;
-        let resp = reqwest::Client::new().delete(&http_url).send().await?;
-        Ok(resp.status().is_success())
+        let Ok(http_url) = self.to_http_url() else {
+            return Ok(false);
+        };
+        match reqwest::Client::new().delete(&http_url).send().await {
+            Ok(resp) => Ok(resp.status().is_success()),
+            Err(_) => Ok(false),
+        }
     }
 }
 

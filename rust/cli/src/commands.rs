@@ -53,7 +53,9 @@ pub fn parse_command(input: &str) -> Option<ShellCommand> {
         "hardware" | "hw" => ShellCommand::Hardware,
         "backends" | "pool" => ShellCommand::Backends,
         "cache" => ShellCommand::Cache {
-            clear: matches!(arg, Some("clear" | "purge")),
+            clear: arg
+                .map(|a| matches!(a.to_ascii_lowercase().as_str(), "clear" | "purge" | "reset"))
+                .unwrap_or(false),
         },
         "goal" | "optimize" | "route" => match arg {
             None => ShellCommand::Goal(None),

@@ -39,11 +39,15 @@ impl std::str::FromStr for OptimizationGoal {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "balanced" | "auto" => Ok(Self::Balanced),
-            "latency" | "fast" | "low_latency" | "low-latency" => Ok(Self::LowLatency),
-            "cost" | "local" | "low_cost" | "low-cost" => Ok(Self::LowCost),
-            "quality" | "cloud" | "max_quality" | "max-quality" => Ok(Self::MaxQuality),
+        let normalized = s
+            .trim()
+            .to_ascii_lowercase()
+            .replace(['-', ' '], "_");
+        match normalized.as_str() {
+            "" | "balanced" | "auto" | "default" => Ok(Self::Balanced),
+            "latency" | "fast" | "speed" | "low_latency" => Ok(Self::LowLatency),
+            "cost" | "cheap" | "local" | "low_cost" => Ok(Self::LowCost),
+            "quality" | "best" | "cloud" | "max_quality" => Ok(Self::MaxQuality),
             other => Err(format!("unknown optimization goal: '{other}'")),
         }
     }

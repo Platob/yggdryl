@@ -54,6 +54,16 @@ pub trait BaseURL: BaseURI {
         self.push_segment(segment)?;
         Ok(self)
     }
+
+    /// Best-effort creation of the resource located by this `BaseURL`.
+    async fn create_url(&self) -> Result<bool> {
+        self.create().await
+    }
+
+    /// Best-effort deletion of the resource located by this `BaseURL`.
+    async fn delete_url(&self) -> Result<bool> {
+        self.delete().await
+    }
 }
 
 /// Generic adaptive `URL` enum redirecting transparently via `Scheme::redirect_url`:
@@ -273,6 +283,15 @@ impl BaseURI for URL {
             Self::Mrl(v) => v.to_urn(),
             Self::Arl(v) => v.to_urn(),
             Self::Http(v) => v.to_urn(),
+        }
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Lrl(v) => v.create().await,
+            Self::Mrl(v) => v.create().await,
+            Self::Arl(v) => v.create().await,
+            Self::Http(v) => v.create().await,
         }
     }
 

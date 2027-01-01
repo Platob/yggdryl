@@ -40,18 +40,18 @@ pub struct AwsConfig {
 
 impl Default for AwsConfig {
     fn default() -> Self {
-        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let secret_access_key = std::env::var("AWS_SECRET_ACCESS_KEY")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let session_token = std::env::var("AWS_SESSION_TOKEN")
-            .ok()
-            .filter(|v| !v.is_empty());
-        let region = std::env::var("AWS_REGION")
-            .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-            .unwrap_or_else(|_| "us-east-1".to_string());
+        let env_non_empty = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
+        let access_key_id = env_non_empty("AWS_ACCESS_KEY_ID");
+        let secret_access_key = env_non_empty("AWS_SECRET_ACCESS_KEY");
+        let session_token = env_non_empty("AWS_SESSION_TOKEN");
+        let region = env_non_empty("AWS_REGION")
+            .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".to_string());
         let enabled = access_key_id.is_some() && secret_access_key.is_some();
 
         Self {
@@ -60,11 +60,11 @@ impl Default for AwsConfig {
             access_key_id,
             secret_access_key,
             session_token,
-            s3_bucket: std::env::var("YGGDRYL_AWS_S3_BUCKET").ok(),
+            s3_bucket: env_non_empty("YGGDRYL_AWS_S3_BUCKET"),
             s3_prefix: "models".to_string(),
             backend: AwsBackend::Bedrock,
             default_remote_model: "anthropic.claude-3-5-haiku-20241022-v1:0".to_string(),
-            endpoint_override: std::env::var("YGGDRYL_AWS_ENDPOINT").ok(),
+            endpoint_override: env_non_empty("YGGDRYL_AWS_ENDPOINT"),
         }
     }
 }

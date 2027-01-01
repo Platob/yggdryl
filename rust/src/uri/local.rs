@@ -41,18 +41,25 @@ impl Lrl {
     }
 
     /// Parses any `file://`, `local://`, `fs://`, Windows path (`C:\...`, `\\server\share\...`,
-    /// `\\?\C:\...`), or POSIX path (`/var/...`, `./rel/...`) into a canonically normalized `Lrl`.
+    /// `\\?\C:\...`), POSIX path (`/var/...`, `./rel/...`), or bare relative path (`models/a.gguf`)
+    /// into a canonically normalized `Lrl`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err(Error::Config("empty LRL".to_string()));
         }
 
-        if is_native_local_path(trimmed) {
+        if is_native_local_path(trimmed) || !trimmed.contains(':') {
             return Ok(Self::from_native_disk_str(trimmed));
         }
 
-        let uri = RawUri::parse(trimmed)?;
+        let uri = match RawUri::parse(trimmed) {
+            Ok(u) => u,
+            Err(_) if trimmed.contains('\\') || trimmed.contains('/') => {
+                return Ok(Self::from_native_disk_str(trimmed));
+            }
+            Err(e) => return Err(e),
+        };
         let scheme = Scheme::parse(&uri.scheme)?;
         if scheme != Scheme::Local {
             return Err(Error::Config(format!(
@@ -303,6 +310,32 @@ impl BaseURI for Lrl {
         Ok(URN::Lrn(self.to_lrn()?))
     }
 
+    async fn create(&self) -> Result<bool> {
+        let path = self.to_path()?;
+        if path.exists() {
+            return Ok(false);
+        }
+        if self.inner.path.ends_with('/') {
+            tokio::fs::create_dir_all(&path).await?;
+            return Ok(true);
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(Error::Io(e)),
+        }
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         let path = self.to_path()?;
         Ok(tokio::fs::read(&path).await?)
@@ -332,11 +365,21 @@ impl BaseURI for Lrl {
 
     async fn delete(&self) -> Result<bool> {
         let path = self.to_path()?;
-        if path.exists() {
-            tokio::fs::remove_file(&path).await?;
-            Ok(true)
-        } else {
-            Ok(false)
+        match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) => {
+                let res = if meta.is_dir() {
+                    tokio::fs::remove_dir_all(&path).await
+                } else {
+                    tokio::fs::remove_file(&path).await
+                };
+                match res {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(Error::Io(e)),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Ok(false),
         }
     }
 }
@@ -392,15 +435,19 @@ pub struct Lrn {
 }
 
 impl Lrn {
-    /// Builds a validated, cross-platform normalized disk `Lrn` (`lrn:<namespace>:<name>`).
+    /// Builds a cross-platform normalized disk `Lrn` (`lrn:<namespace>:<name>`).
+    /// Permissively defaults an empty namespace to `"default"`.
     pub fn new(namespace: impl Into<String>, name: impl Into<String>) -> Result<Self> {
-        let namespace = namespace.into().trim().to_ascii_lowercase();
+        let raw_ns = namespace.into().trim().to_ascii_lowercase();
+        let namespace = if raw_ns.is_empty() {
+            "default".to_string()
+        } else {
+            raw_ns
+        };
         let clean_name = normalize_lrn_name(&name.into());
 
-        if namespace.is_empty() || clean_name.is_empty() {
-            return Err(Error::Config(
-                "LRN requires non-empty namespace and name".to_string(),
-            ));
+        if clean_name.is_empty() {
+            return Err(Error::Config("LRN requires a non-empty name".to_string()));
         }
         let full_path = format!("{namespace}:{clean_name}");
         Ok(Self {
@@ -416,7 +463,8 @@ impl Lrn {
         Self::new(namespace, name)
     }
 
-    /// Parses `lrn:<namespace>:<name>[#fragment]` (also accepts `lrn:disk:<ns>:<name>` and `lrn:local:<ns>:<name>`).
+    /// Parses `lrn:<namespace>:<name>[#fragment]`, permissively accepting single-segment
+    /// `lrn:<name>` (default namespace `"default"`) as well as `lrn:disk:<ns>:<name>` and `lrn:local:<ns>:<name>`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let (scheme_part, rest) = trimmed
@@ -433,19 +481,19 @@ impl Lrn {
             None => (rest, None),
         };
 
-        let (first, tail) = before_frag.split_once(':').ok_or_else(|| {
-            Error::Config(format!("LRN must be 'lrn:<namespace>:<name>': '{trimmed}'"))
-        })?;
-
-        // Accept optional redundant disk prefix `lrn:disk:<ns>:<name>` or `lrn:local:<ns>:<name>` / `lrn:file:<ns>:<name>`.
-        let (namespace, name) = if matches!(first.to_ascii_lowercase().as_str(), "disk" | "local" | "file") {
-            if let Some((ns, actual_name)) = tail.split_once(':') {
-                (ns, actual_name)
-            } else {
-                (first, tail)
+        let (namespace, name) = match before_frag.split_once(':') {
+            Some((first, tail)) => {
+                if matches!(first.to_ascii_lowercase().as_str(), "disk" | "local" | "file") {
+                    if let Some((ns, actual_name)) = tail.split_once(':') {
+                        (ns, actual_name)
+                    } else {
+                        ("default", tail)
+                    }
+                } else {
+                    (first, tail)
+                }
             }
-        } else {
-            (first, tail)
+            None => ("default", before_frag),
         };
 
         let mut lrn = Self::new(namespace, percent_decode(name)?)?;
@@ -548,6 +596,10 @@ impl BaseURI for Lrn {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Lrn(self.clone()))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        self.to_lrl().create().await
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {
@@ -778,6 +830,13 @@ impl BaseURI for Lri {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Lrn(self.to_lrn()?))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Lrl(l) => l.create().await,
+            Self::Lrn(n) => n.create().await,
+        }
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {

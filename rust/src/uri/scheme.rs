@@ -73,7 +73,8 @@ impl Scheme {
         })
     }
 
-    /// Detects the `Scheme` of a full URI, URL, URN, or native Windows/POSIX path string.
+    /// Detects the `Scheme` of a full URI, URL, URN, or native Windows/POSIX/relative path string.
+    /// Permissively treats bare relative paths (e.g. `"models/smol.gguf"`, `"notes.txt"`) as `Scheme::Local`.
     pub fn detect(input: &str) -> Result<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -82,10 +83,13 @@ impl Scheme {
         if is_native_local_path(trimmed) {
             return Ok(Self::Local);
         }
-        let (scheme_raw, _) = trimmed
-            .split_once(':')
-            .ok_or_else(|| Error::Config(format!("missing scheme in URI: '{trimmed}'")))?;
-        Self::parse(scheme_raw)
+        match trimmed.split_once(':') {
+            Some((scheme_raw, _)) if is_valid_scheme(scheme_raw) => Self::parse(scheme_raw),
+            // Permissively treat bare relative filenames/paths (e.g. `models/a.gguf`, `foo.txt`) as local disk.
+            None => Ok(Self::Local),
+            Some(_) if trimmed.contains('\\') || trimmed.contains('/') => Ok(Self::Local),
+            Some((scheme_raw, _)) => Self::parse(scheme_raw),
+        }
     }
 
     /// Canonical lowercase scheme string emitted when formatting URIs.

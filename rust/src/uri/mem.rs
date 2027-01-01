@@ -69,6 +69,20 @@ impl RamStore {
         Ok(())
     }
 
+    /// Atomically creates an empty entry under `key` if absent, returning `true` if created.
+    pub fn create_if_absent(&self, key: impl Into<String>) -> Result<bool> {
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| Error::Cache("RAM store lock poisoned".to_string()))?;
+        let key = key.into();
+        if guard.contains_key(&key) {
+            return Ok(false);
+        }
+        guard.insert(key, Arc::new(Vec::new()));
+        Ok(true)
+    }
+
     /// Returns `true` if `key` exists in RAM.
     pub fn contains(&self, key: &str) -> bool {
         self.entries
@@ -145,13 +159,14 @@ pub struct Mrl {
 
 impl Mrl {
     /// Creates a canonically normalized RAM-backed `Mrl` (`mem://<namespace>/<path>`).
+    /// Permissively defaults an empty namespace to `"default"`.
     pub fn new(namespace: &str, path: &str) -> Result<Self> {
-        let ns = namespace.trim().to_ascii_lowercase();
-        if ns.is_empty() {
-            return Err(Error::Config(
-                "MRL requires a non-empty namespace (e.g. mem://cache/key)".to_string(),
-            ));
-        }
+        let raw_ns = namespace.trim().to_ascii_lowercase();
+        let ns = if raw_ns.is_empty() {
+            "default".to_string()
+        } else {
+            raw_ns
+        };
         let slashed = path.replace('\\', "/");
         let canonical_path = encode_canonical_segments(&slashed, false);
         Ok(Self {
@@ -160,6 +175,7 @@ impl Mrl {
     }
 
     /// Parses any `mem://`, `ram://`, or `memory://` locator into a canonical `Mrl`.
+    /// Permissively defaults omitted namespaces (e.g. `mem:///key`) to `"default"`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -178,11 +194,7 @@ impl Mrl {
             .as_ref()
             .map(|a| a.host.trim())
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| {
-                Error::Config(format!(
-                    "MRL '{trimmed}' requires a namespace host (e.g. mem://cache/key)"
-                ))
-            })?
+            .unwrap_or("default")
             .to_ascii_lowercase();
 
         let decoded_path = percent_decode(&uri.path)?.replace('\\', "/");
@@ -296,10 +308,11 @@ impl BaseURI for Mrl {
     }
 
     fn set_authority(&mut self, authority: Option<Authority>) -> Result<()> {
-        let auth = authority
-            .filter(|a| !a.host.trim().is_empty())
-            .ok_or_else(|| Error::Config("MRL requires a non-empty namespace host".to_string()))?;
-        self.inner.authority = Some(Authority::new(auth.host.trim().to_ascii_lowercase(), None));
+        let host = authority
+            .map(|a| a.host.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "default".to_string());
+        self.inner.authority = Some(Authority::new(host, None));
         Ok(())
     }
 
@@ -333,6 +346,10 @@ impl BaseURI for Mrl {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Mrn(self.to_mrn()?))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        ram_store().create_if_absent(self.ram_key())
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {
@@ -402,14 +419,18 @@ pub struct Mrn {
 }
 
 impl Mrn {
-    /// Builds a validated, cross-platform normalized `Mrn` (`mrn:<namespace>:<name>`).
+    /// Builds a cross-platform normalized `Mrn` (`mrn:<namespace>:<name>`).
+    /// Permissively defaults an empty namespace to `"default"`.
     pub fn new(namespace: impl Into<String>, name: impl Into<String>) -> Result<Self> {
-        let namespace = namespace.into().trim().to_ascii_lowercase();
+        let raw_ns = namespace.into().trim().to_ascii_lowercase();
+        let namespace = if raw_ns.is_empty() {
+            "default".to_string()
+        } else {
+            raw_ns
+        };
         let clean_name = normalize_mrn_name(&name.into());
-        if namespace.is_empty() || clean_name.is_empty() {
-            return Err(Error::Config(
-                "MRN requires non-empty namespace and name".to_string(),
-            ));
+        if clean_name.is_empty() {
+            return Err(Error::Config("MRN requires a non-empty name".to_string()));
         }
         let full_path = format!("{namespace}:{clean_name}");
         Ok(Self {
@@ -420,7 +441,8 @@ impl Mrn {
         })
     }
 
-    /// Parses `mrn:<namespace>:<name>[#fragment]` (also accepts legacy `mrn:ram:<ns>:<name>` / `mrn:mem:<ns>:<name>`).
+    /// Parses `mrn:<namespace>:<name>[#fragment]`, permissively accepting single-segment
+    /// `mrn:<name>` (default namespace `"default"`) as well as `mrn:ram:<ns>:<name>` / `mrn:mem:<ns>:<name>`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         let (scheme_part, rest) = trimmed
@@ -437,20 +459,19 @@ impl Mrn {
             None => (rest, None),
         };
 
-        let (ns, name_raw) = before_frag.split_once(':').ok_or_else(|| {
-            Error::Config(format!("MRN must be 'mrn:<namespace>:<name>': '{trimmed}'"))
-        })?;
-
-        // Accept optional redundant tier prefix `mrn:ram:<ns>:<name>` or `mrn:mem:<ns>:<name>`.
-        let (namespace, name) = if matches!(ns.to_ascii_lowercase().as_str(), "ram" | "mem" | "memory")
-        {
-            if let Some((actual_ns, actual_name)) = name_raw.split_once(':') {
-                (actual_ns, actual_name)
-            } else {
-                (ns, name_raw)
+        let (namespace, name) = match before_frag.split_once(':') {
+            Some((ns, name_raw)) => {
+                if matches!(ns.to_ascii_lowercase().as_str(), "ram" | "mem" | "memory") {
+                    if let Some((actual_ns, actual_name)) = name_raw.split_once(':') {
+                        (actual_ns, actual_name)
+                    } else {
+                        ("default", name_raw)
+                    }
+                } else {
+                    (ns, name_raw)
+                }
             }
-        } else {
-            (ns, name_raw)
+            None => ("default", before_frag),
         };
 
         let mut mrn = Self::new(namespace, percent_decode(name)?)?;
@@ -554,6 +575,10 @@ impl BaseURI for Mrn {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Mrn(self.clone()))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        self.to_mrl().create().await
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {
@@ -797,6 +822,13 @@ impl BaseURI for Mri {
 
     fn to_urn(&self) -> Result<URN> {
         Ok(URN::Mrn(self.to_mrn()?))
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Mrl(l) => l.create().await,
+            Self::Mrn(n) => n.create().await,
+        }
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {

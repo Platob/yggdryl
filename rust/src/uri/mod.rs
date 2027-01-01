@@ -102,9 +102,10 @@ impl Authority {
 
     /// Parses `[userinfo@]host[:port]` (supports bracketed IPv6 hosts like `[::1]:8080`).
     pub fn parse(raw: &str) -> Result<Self> {
-        let (userinfo, host_port) = match raw.rsplit_once('@') {
-            Some((u, hp)) => (Some(percent_decode(u)?), hp),
-            None => (None, raw),
+        let trimmed = raw.trim();
+        let (userinfo, host_port) = match trimmed.rsplit_once('@') {
+            Some((u, hp)) => (Some(percent_decode(u.trim())?), hp.trim()),
+            None => (None, trimmed),
         };
 
         let (host, port) = if host_port.starts_with('[') {
@@ -112,13 +113,16 @@ impl Authority {
                 .find(']')
                 .ok_or_else(|| Error::Config(format!("invalid IPv6 authority: '{raw}'")))?;
             let host = host_port[..=end].to_string();
-            let rest = &host_port[end + 1..];
+            let rest = host_port[end + 1..].trim();
             let port = if let Some(p_str) = rest.strip_prefix(':') {
-                Some(
-                    p_str
-                        .parse::<u16>()
-                        .map_err(|_| Error::Config(format!("invalid port in authority: '{raw}'")))?,
-                )
+                let p_trimmed = p_str.trim();
+                if p_trimmed.is_empty() {
+                    None
+                } else {
+                    Some(p_trimmed.parse::<u16>().map_err(|_| {
+                        Error::Config(format!("invalid port in authority: '{raw}'"))
+                    })?)
+                }
             } else if rest.is_empty() {
                 None
             } else {
@@ -126,13 +130,14 @@ impl Authority {
             };
             (host, port)
         } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
-            if p_str.is_empty() {
-                (h.to_string(), None)
+            let p_trimmed = p_str.trim();
+            if p_trimmed.is_empty() {
+                (h.trim().to_string(), None)
             } else {
-                let port = p_str
+                let port = p_trimmed
                     .parse::<u16>()
                     .map_err(|_| Error::Config(format!("invalid port in authority: '{raw}'")))?;
-                (h.to_string(), Some(port))
+                (h.trim().to_string(), Some(port))
             }
         } else {
             (host_port.to_string(), None)
@@ -555,8 +560,31 @@ pub trait BaseURI: Send + Sync {
     }
 
     // -------------------------------------------------------------------------
-    // Generic Async Byte I/O
+    // Generic Async Byte I/O & Best-Effort Lifecycle (`create` / `delete`)
     // -------------------------------------------------------------------------
+
+    /// Best-effort idempotent resource creation (creates an empty file/dir/RAM slot/object
+    /// when missing). Returns `Ok(true)` if newly created, or `Ok(false)` if it already existed
+    /// or is a non-materializable logical URI (never fails strictly for logical URIs).
+    async fn create(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Best-effort creation initialized with `data` only if the resource does not yet exist.
+    /// Returns `Ok(true)` if created and written, `Ok(false)` if already present.
+    async fn create_with_bytes(&self, data: &[u8]) -> Result<bool> {
+        if self.exists().await.unwrap_or(false) {
+            return Ok(false);
+        }
+        self.write_bytes(data).await?;
+        Ok(true)
+    }
+
+    /// Guarantees best-effort existence without failing on already-present or logical URIs.
+    async fn ensure(&self) -> Result<()> {
+        let _ = self.create().await?;
+        Ok(())
+    }
 
     /// Reads all bytes from the underlying resource (disk, RAM, HTTP, or AWS S3).
     async fn read_bytes(&self) -> Result<Vec<u8>>;
@@ -567,8 +595,11 @@ pub trait BaseURI: Send + Sync {
     /// Checks whether the addressed resource currently exists.
     async fn exists(&self) -> Result<bool>;
 
-    /// Deletes the addressed resource, returning `true` if it existed.
-    async fn delete(&self) -> Result<bool>;
+    /// Best-effort idempotent deletion, returning `Ok(true)` if the resource existed and was
+    /// removed, or `Ok(false)` if absent or purely logical (never fails strictly on missing resources).
+    async fn delete(&self) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl Clone for Box<dyn BaseURI> {
@@ -783,6 +814,10 @@ impl BaseURI for RawUri {
         Ok(URI::Raw(self.clone()))
     }
 
+    async fn create(&self) -> Result<bool> {
+        Ok(false)
+    }
+
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         Err(Error::Unsupported(format!(
             "raw URI scheme '{}' does not support direct byte reads",
@@ -802,10 +837,7 @@ impl BaseURI for RawUri {
     }
 
     async fn delete(&self) -> Result<bool> {
-        Err(Error::Unsupported(format!(
-            "raw URI scheme '{}' does not support deletion",
-            self.scheme
-        )))
+        Ok(false)
     }
 }
 
@@ -1064,6 +1096,14 @@ impl BaseURI for URI {
             Self::Url(v) => v.to_cache_subpath(),
             Self::Urn(v) => v.to_cache_subpath(),
             Self::Raw(v) => v.to_cache_subpath(),
+        }
+    }
+
+    async fn create(&self) -> Result<bool> {
+        match self {
+            Self::Url(v) => v.create().await,
+            Self::Urn(v) => v.create().await,
+            Self::Raw(v) => v.create().await,
         }
     }
 
@@ -1480,41 +1520,38 @@ pub fn percent_encode_segment(input: &str) -> String {
     out
 }
 
-/// Decodes `%XX` sequences into UTF-8 text.
+/// Permissively decodes `%XX` sequences into UTF-8 text.
+/// Literal `%` characters not followed by two valid hex digits (e.g. `model_50%_q4.gguf`)
+/// are safely preserved rather than failing strictly.
 pub fn percent_decode(input: &str) -> Result<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' {
-            if i + 2 >= bytes.len() {
-                return Err(Error::Config(format!(
-                    "truncated percent-encoding in '{input}'"
-                )));
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (from_hex_opt(bytes[i + 1]), from_hex_opt(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
             }
-            let hi = from_hex(bytes[i + 1])?;
-            let lo = from_hex(bytes[i + 2])?;
-            out.push((hi << 4) | lo);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
         }
+        out.push(bytes[i]);
+        i += 1;
     }
-    String::from_utf8(out)
-        .map_err(|e| Error::Config(format!("invalid UTF-8 in percent-decoded URI: {e}")))
+    Ok(String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 fn is_unreserved(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')
 }
 
-fn from_hex(b: u8) -> Result<u8> {
+fn from_hex_opt(b: u8) -> Option<u8> {
     match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(Error::Config(format!("invalid hex digit '{}'", b as char))),
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

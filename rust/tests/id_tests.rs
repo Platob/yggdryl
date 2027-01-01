@@ -437,3 +437,96 @@ fn full_uri_url_urn_and_aws_interops() {
     ));
     let _ = RfcUrn::model("smollm", "smollm2-135m-q4");
 }
+
+#[tokio::test]
+async fn best_effort_create_and_delete_across_base_uri_url_urn() {
+    // 1. Disk URL (`Lrl`): idempotent create, ensure, create_with_bytes, delete (file + missing)
+    let tmp = TempDir::new().unwrap();
+    let file_path = tmp.path().join("deep").join("created.txt");
+    let disk_url = URL::from_local_path(&file_path);
+
+    assert!(disk_url.create_url().await.unwrap()); // newly created
+    assert!(!disk_url.create_url().await.unwrap()); // already exists -> Ok(false), never fails
+    disk_url.ensure().await.unwrap();
+    assert!(disk_url.exists().await.unwrap());
+    assert!(disk_url.delete_url().await.unwrap()); // deleted
+    assert!(!disk_url.delete_url().await.unwrap()); // already gone -> Ok(false), never fails
+
+    assert!(disk_url.create_with_bytes(b"hello-disk").await.unwrap());
+    assert!(!disk_url.create_with_bytes(b"overwrite-skipped").await.unwrap());
+    assert_eq!(disk_url.read_bytes().await.unwrap(), b"hello-disk");
+    assert!(disk_url.delete().await.unwrap());
+
+    // 2. Memory URN (`Mrn`) & URI: create_urn / delete_urn idempotency
+    let mem_urn = URN::parse("mrn:lifecycle:slot_a").unwrap();
+    assert!(mem_urn.create_urn().await.unwrap());
+    assert!(!mem_urn.create_urn().await.unwrap());
+    assert!(mem_urn.exists().await.unwrap());
+    assert!(mem_urn.delete_urn().await.unwrap());
+    assert!(!mem_urn.delete_urn().await.unwrap());
+
+    // 3. Logical-only RFC URN & RawUri & non-HTTP WebSocket URI: best-effort Ok(false), never fail!
+    let model_urn = URN::model("smollm", "smollm2-135m-q4");
+    assert!(!model_urn.create_urn().await.unwrap());
+    assert!(!model_urn.delete_urn().await.unwrap());
+    model_urn.ensure().await.unwrap();
+
+    let raw_uri = URI::parse("grpc://127.0.0.1:50051/infer").unwrap();
+    assert!(!raw_uri.create().await.unwrap());
+    assert!(!raw_uri.delete().await.unwrap());
+
+    let ws_uri = URI::parse("wss://stream.example.com/chat").unwrap();
+    assert!(!ws_uri.create().await.unwrap());
+    assert!(!ws_uri.delete().await.unwrap());
+}
+
+#[test]
+fn permissive_incoming_inputs_normalize_safely_project_wide() {
+    use yggdryl::config::OptimizationGoal;
+    use yggdryl::llm::GenerationConfig;
+    use yggdryl::model::ModelRegistry;
+
+    // 1. Literal '%' in filenames does not fail percent_decode
+    let pct = Lrl::parse(r"C:\models\smol_50%_quant.gguf").unwrap();
+    assert_eq!(pct.file_name().as_deref(), Some("smol_50%_quant.gguf"));
+
+    // 2. Bare relative paths without scheme permissively resolve to Scheme::Local (`Lrl`)
+    let rel = URI::parse("models/smollm2/weights.gguf").unwrap();
+    assert_eq!(rel.scheme_kind(), Scheme::Local);
+    assert!(matches!(rel, URI::Url(URL::Lrl(_))));
+
+    // 3. Omitted namespaces in MRL / MRN / LRN permissively default to "default"
+    let mrl_def = Mrl::parse("mem:///ephemeral_slot").unwrap();
+    assert_eq!(mrl_def.namespace(), "default");
+    assert_eq!(mrl_def.key().unwrap(), "ephemeral_slot");
+
+    let mrn_def = Mrn::parse("mrn:single_slot").unwrap();
+    assert_eq!(mrn_def.namespace(), "default");
+    assert_eq!(mrn_def.specific(), "single_slot");
+
+    let lrn_def = Lrn::parse("lrn:single_blob").unwrap();
+    assert_eq!(lrn_def.namespace(), "default");
+    assert_eq!(lrn_def.specific(), "single_blob");
+
+    // 4. Permissive OptimizationGoal aliases & spacing
+    assert_eq!("low latency".parse::<OptimizationGoal>().unwrap(), OptimizationGoal::LowLatency);
+    assert_eq!("CHEAP".parse::<OptimizationGoal>().unwrap(), OptimizationGoal::LowCost);
+    assert_eq!("".parse::<OptimizationGoal>().unwrap(), OptimizationGoal::Balanced);
+
+    // 5. Case-insensitive & trimmed ModelRegistry lookup
+    let reg = ModelRegistry::with_presets();
+    assert_eq!(reg.get("  SmolLM2-135M-Q4  ").unwrap().id(), "smollm2-135m-q4");
+
+    // 6. GenerationConfig::sanitized safely clamps extreme/NaN values
+    let mut dirty = GenerationConfig::default();
+    dirty.max_tokens = 0;
+    dirty.temperature = f64::NAN;
+    dirty.top_p = 5.0;
+    dirty.repeat_penalty = -3.0;
+    let clean = dirty.sanitized();
+    assert_eq!(clean.max_tokens, 1);
+    assert!((clean.temperature - 0.7).abs() < 1e-6);
+    assert!((clean.top_p - 1.0).abs() < 1e-6);
+    assert!((clean.repeat_penalty - 0.5).abs() < 1e-6);
+}
+
