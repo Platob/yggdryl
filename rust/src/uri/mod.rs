@@ -10,6 +10,7 @@ pub mod http;
 pub mod local;
 pub mod mem;
 pub mod scheme;
+pub mod stream;
 pub mod url;
 pub mod urn;
 
@@ -28,6 +29,10 @@ pub use http::HttpUri;
 pub use local::{Lri, Lrl, Lrn};
 pub use mem::{Mri, Mrl, Mrn, RamStore, ram_store};
 pub use scheme::Scheme;
+pub use stream::{
+    ByteStream, MappedBytes, StreamBatchConfig, collect_stream, rebatch_stream, stream_from_bytes,
+    stream_from_shared,
+};
 pub use url::{BaseURL, URL};
 pub use urn::{BaseURN, RfcUrn, URN};
 
@@ -589,8 +594,31 @@ pub trait BaseURI: Send + Sync {
     /// Reads all bytes from the underlying resource (disk, RAM, HTTP, or AWS S3).
     async fn read_bytes(&self) -> Result<Vec<u8>>;
 
+    /// Zero-copy read via OS `mmap` (Disk `Lrl`) or shared `Arc<Vec<u8>>` (RAM `Mrl`),
+    /// falling back to owned `Bytes` for network resources.
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        Ok(MappedBytes::Owned(bytes::Bytes::from(
+            self.read_bytes().await?,
+        )))
+    }
+
+    /// Streams resource bytes in configurable `StreamBatchConfig` batches (using `mmap`
+    /// or true async streaming on specialized backends).
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        Ok(self.read_mmap().await?.into_stream(config))
+    }
+
     /// Writes all bytes to the underlying resource (atomic disk write, RAM store, HTTP PUT, or AWS S3 PUT).
     async fn write_bytes(&self, data: &[u8]) -> Result<()>;
+
+    /// Writes a batched `ByteStream` to the underlying resource, returning total bytes written.
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        let cfg = config.sanitized();
+        let data = collect_stream(stream, cfg.max_memory_bytes).await?;
+        let written = data.len() as u64;
+        self.write_bytes(&data).await?;
+        Ok(written)
+    }
 
     /// Checks whether the addressed resource currently exists.
     async fn exists(&self) -> Result<bool>;
@@ -1115,11 +1143,35 @@ impl BaseURI for URI {
         }
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        match self {
+            Self::Url(v) => v.read_mmap().await,
+            Self::Urn(v) => v.read_mmap().await,
+            Self::Raw(v) => v.read_mmap().await,
+        }
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        match self {
+            Self::Url(v) => v.read_stream(config).await,
+            Self::Urn(v) => v.read_stream(config).await,
+            Self::Raw(v) => v.read_stream(config).await,
+        }
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         match self {
             Self::Url(v) => v.write_bytes(data).await,
             Self::Urn(v) => v.write_bytes(data).await,
             Self::Raw(v) => v.write_bytes(data).await,
+        }
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        match self {
+            Self::Url(v) => v.write_stream(stream, config).await,
+            Self::Urn(v) => v.write_stream(stream, config).await,
+            Self::Raw(v) => v.write_stream(stream, config).await,
         }
     }
 

@@ -23,6 +23,13 @@ See [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) for full archit
 - **Dedicated Provider Modules**:
   - `src/hf/` — HuggingFace Hub config (`HfConfig`) and cached source (`HfSource`).
   - `src/aws/` — AWS URI (`Ari`/`Arn`/`Arl`), config (`AwsConfig`), pure-Rust `AwsSigV4`, `AwsSource`, and `AwsEngine`.
+- **Generic Streaming, Zero-Copy `mmap`, Tiered DRAM & Apache Arrow IPC Memory (`src/uri/stream.rs`, `src/memory/`)**:
+  - `BaseURI::{read_mmap, read_stream, write_stream}` with `StreamBatchConfig` (OS `mmap` on Disk, zero-copy `Arc<Vec<u8>>` in RAM, chunked HTTP/S3 streams).
+  - `DramPool` (`.cache/yggdryl/dram`): Live GPU/RAM/CPU/Disk auto-spilling memory pool with zero-copy `mmap` reads, hot promotion, and a dedicated Garbage Collector.
+  - `ArrowMemoryStore` (`.cache/yggdryl/ai`): Apache Arrow IPC columnar cache & categorized context memory with semantic classification, similarity recall, and async auto-compaction.
+- **Mixture of Experts & Model Self-Improvement (`src/agent/moe.rs`, `src/agent/self_improve.rs`)**:
+  - `MoeRouter` categorizes prompts, selects optimal models/experts, warms categorized memories in `DramPool`, and tracks live per-expert telemetry.
+  - `SelfImprover` refines & shrinks real GGUF/vector weights (outlier clipping, magnitude pruning, Q4/Q8 block quantization) into Arrow IPC artifacts stored at any `URL` (local `.cache/yggdryl/ai/models` first, seamlessly stream-exportable to AWS `s3://...`).
 - **Automated Cross-Platform Releases**:
   - `.github/workflows/release.yml` monitors `version` in `rust/Cargo.toml` on `main` and automatically publishes GitHub Releases with prebuilt `yggdryl` binaries for Linux, macOS, and Windows.
 

@@ -464,6 +464,21 @@ impl BaseURI for HttpUri {
         self.get_with_headers(&[]).await
     }
 
+    async fn read_stream(
+        &self,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<crate::uri::ByteStream> {
+        let http_url = self.to_http_url()?;
+        let resp = reqwest::Client::new().get(&http_url).send().await?;
+        if !resp.status().is_success() {
+            return Err(Error::Network(format!(
+                "HTTP {} streaming {http_url}",
+                resp.status()
+            )));
+        }
+        Ok(crate::uri::rebatch_stream(resp.bytes_stream(), config))
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let http_url = self.to_http_url()?;
         let resp = reqwest::Client::new()

@@ -13,6 +13,7 @@ pub mod error;
 pub mod hardware;
 pub mod hf;
 pub mod llm;
+pub mod memory;
 pub mod model;
 pub mod source;
 pub mod uri;
@@ -20,7 +21,8 @@ pub mod uri;
 use std::sync::Arc;
 
 use crate::agent::{
-    Agent, CacheStatsTool, CalculatorTool, ListDirTool, ReadFileTool, SystemInfoTool,
+    Agent, CacheStatsTool, CalculatorTool, ListDirTool, MoeRouter, ReadFileTool, SelfImprover,
+    SystemInfoTool,
 };
 use crate::aws::{AwsEngine, AwsSource};
 use crate::cache::{BaseCache, DiskCache, ResponseCache};
@@ -30,6 +32,7 @@ use crate::error::Result;
 use crate::hardware::{BaseHardwareProbe, Scheduler, SystemProbe};
 use crate::hf::HfSource;
 use crate::llm::{BaseLlm, Llm};
+use crate::memory::{ArrowMemoryStore, DramConfig, DramPool};
 use crate::model::ModelRegistry;
 use crate::source::{BaseSource, ProgressCallback, SourceRouter};
 
@@ -41,7 +44,15 @@ pub struct Runtime {
     pub probe: Arc<dyn BaseHardwareProbe>,
     /// Disk artifact cache.
     pub cache: Arc<dyn BaseCache>,
-    /// Model registry containing `hf` and `aws` presets.
+    /// Scalable auto-spilling GPU/RAM/Disk DRAM pool (`.cache/yggdryl/dram`).
+    pub dram: Arc<DramPool>,
+    /// Apache Arrow IPC categorized context & AI memory store (`.cache/yggdryl/ai`).
+    pub memory: Arc<ArrowMemoryStore>,
+    /// Mixture-of-Experts semantic router.
+    pub moe: Arc<MoeRouter>,
+    /// Self-improvement & model vector refinement/shrinking engine.
+    pub improver: Arc<SelfImprover>,
+    /// Model registry containing `hf`, `aws`, and self-refined presets.
     pub registry: Arc<ModelRegistry>,
     /// Composite source router (`hf` primary, `aws` secondary).
     pub source: Arc<SourceRouter>,
@@ -49,7 +60,7 @@ pub struct Runtime {
     pub engine: Arc<Engine>,
     /// Generic conversational `Llm`.
     pub llm: Arc<Llm>,
-    /// Generic autonomous `Agent` with built-in tools.
+    /// Generic autonomous `Agent` with built-in tools, Arrow IPC memory, and MoE router.
     pub agent: Arc<Agent>,
 }
 
@@ -72,6 +83,10 @@ impl Runtime {
             config.cache.response_cache_ttl_secs,
         ));
 
+        let dram = Arc::new(DramPool::open(DramConfig::default(), Arc::clone(&probe))?);
+        let memory = Arc::new(ArrowMemoryStore::open_default_sync(Some(Arc::clone(&dram)))?);
+        let moe = Arc::new(MoeRouter::with_defaults());
+
         let hf_source: Arc<dyn BaseSource> =
             Arc::new(HfSource::new(config.hf.clone(), Arc::clone(&cache))?);
         let aws_source: Arc<dyn BaseSource> =
@@ -79,6 +94,8 @@ impl Runtime {
         let source = Arc::new(SourceRouter::new(vec![hf_source, aws_source]));
 
         let registry = Arc::new(ModelRegistry::with_presets());
+        let improver = Arc::new(SelfImprover::new(Arc::clone(&memory), Arc::clone(&registry)));
+
         let mut backends: Vec<Arc<dyn BaseEngine>> =
             vec![Arc::new(LocalEngine::new(budget.recommended_threads))];
         if config.aws.is_ready() {
@@ -110,6 +127,9 @@ impl Runtime {
                 config.system_prompt.clone(),
                 budget.recommended_context_tokens,
             )
+            .with_memory(Arc::clone(&memory))
+            .with_dram(Arc::clone(&dram))
+            .with_moe(Arc::clone(&moe))
             .with_tool(Arc::new(SystemInfoTool::new(Arc::clone(&probe))))
             .with_tool(Arc::new(CacheStatsTool::new(Arc::clone(&cache))))
             .with_tool(Arc::new(CalculatorTool))
@@ -121,6 +141,10 @@ impl Runtime {
             config,
             probe,
             cache,
+            dram,
+            memory,
+            moe,
+            improver,
             registry,
             source,
             engine,
@@ -132,7 +156,10 @@ impl Runtime {
 
 /// Commonly used traits, identifiers, and core concrete types.
 pub mod prelude {
-    pub use crate::agent::{Agent, BaseAgent, BaseTool};
+    pub use crate::agent::{
+        Agent, BaseAgent, BaseTool, ExpertDecision, ExpertProfile, MoeRouter, QuantBits,
+        RefinementConfig, RefinementReport, SelfImprover,
+    };
     pub use crate::aws::{Ari, Arl, Arn, AwsBackend, AwsConfig, AwsEngine, AwsSource};
     pub use crate::cache::{BaseCache, CacheKey, DiskCache, ResponseCache};
     pub use crate::config::{CacheConfig, Config, OptimizationGoal, SchedulerConfig};
@@ -143,11 +170,14 @@ pub mod prelude {
     };
     pub use crate::hf::{HfConfig, HfSource};
     pub use crate::llm::{BaseLlm, Llm};
+    pub use crate::memory::{
+        ArrowMemoryConfig, ArrowMemoryStore, ContextCategory, DramConfig, DramPool, MemoryTier,
+    };
     pub use crate::model::{BaseModel, Model, ModelPresets, ModelRegistry};
     pub use crate::source::{BaseSource, SourceRouter};
     pub use crate::uri::{
-        Authority, BaseURI, BaseURL, BaseURN, HttpUri, Lri, Lrl, Lrn, Mri, Mrl, Mrn, RamStore,
-        RawUri, RfcUrn, Scheme, URI, URL, URN,
+        Authority, BaseURI, BaseURL, BaseURN, ByteStream, HttpUri, Lri, Lrl, Lrn, MappedBytes,
+        Mri, Mrl, Mrn, RamStore, RawUri, RfcUrn, Scheme, StreamBatchConfig, URI, URL, URN,
     };
     pub use crate::Runtime;
 }

@@ -370,6 +370,16 @@ impl BaseURI for Arn {
             .await
     }
 
+    async fn read_stream(
+        &self,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<crate::uri::ByteStream> {
+        let cfg = AwsConfig::default();
+        self.to_arl(&cfg.region, cfg.endpoint_override.as_deref())?
+            .read_stream(config)
+            .await
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let cfg = AwsConfig::default();
         self.to_arl(&cfg.region, cfg.endpoint_override.as_deref())?
@@ -857,6 +867,21 @@ impl BaseURI for Arl {
         Ok(resp.bytes().await?.to_vec())
     }
 
+    async fn read_stream(
+        &self,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<crate::uri::ByteStream> {
+        let cfg = AwsConfig::default();
+        let resp = self.signed_request(reqwest::Method::GET, &[], &cfg).await?;
+        if !resp.status().is_success() {
+            return Err(Error::Network(format!(
+                "AWS HTTP {} streaming {self}",
+                resp.status()
+            )));
+        }
+        Ok(crate::uri::rebatch_stream(resp.bytes_stream(), config))
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let cfg = AwsConfig::default();
         let resp = self
@@ -1082,6 +1107,16 @@ impl BaseURI for Ari {
         match self {
             Self::Arn(a) => a.read_bytes().await,
             Self::Arl(l) => l.read_bytes().await,
+        }
+    }
+
+    async fn read_stream(
+        &self,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<crate::uri::ByteStream> {
+        match self {
+            Self::Arn(a) => a.read_stream(config).await,
+            Self::Arl(l) => l.read_stream(config).await,
         }
     }
 

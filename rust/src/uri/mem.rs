@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
 use crate::uri::{
-    Authority, BaseURI, BaseURL, BaseURN, RawUri, Scheme, URI, URL, URN,
-    encode_canonical_segments, normalize_dot_segments, percent_decode,
+    Authority, BaseURI, BaseURL, BaseURN, ByteStream, MappedBytes, RawUri, Scheme,
+    StreamBatchConfig, URI, URL, URN, collect_stream, encode_canonical_segments,
+    normalize_dot_segments, percent_decode,
 };
 
 /// Thread-safe, zero-disk-I/O in-process RAM byte store backing `Mrl`, `Mrn`, and `Mri`.
@@ -356,8 +357,30 @@ impl BaseURI for Mrl {
         ram_store().read(&self.ram_key())
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        let shared = ram_store().read_shared(&self.ram_key()).ok_or_else(|| {
+            Error::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("RAM resource not found: '{}'", self.ram_key()),
+            ))
+        })?;
+        Ok(MappedBytes::Shared(shared))
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        Ok(self.read_mmap().await?.into_stream(config))
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         ram_store().write(self.ram_key(), data)
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        let cfg = config.sanitized();
+        let data = collect_stream(stream, cfg.max_memory_bytes).await?;
+        let written = data.len() as u64;
+        ram_store().write_shared(self.ram_key(), Arc::new(data))?;
+        Ok(written)
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -585,8 +608,20 @@ impl BaseURI for Mrn {
         self.to_mrl().read_bytes().await
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        self.to_mrl().read_mmap().await
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        self.to_mrl().read_stream(config).await
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         self.to_mrl().write_bytes(data).await
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        self.to_mrl().write_stream(stream, config).await
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -838,10 +873,31 @@ impl BaseURI for Mri {
         }
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        match self {
+            Self::Mrl(l) => l.read_mmap().await,
+            Self::Mrn(n) => n.read_mmap().await,
+        }
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        match self {
+            Self::Mrl(l) => l.read_stream(config).await,
+            Self::Mrn(n) => n.read_stream(config).await,
+        }
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         match self {
             Self::Mrl(l) => l.write_bytes(data).await,
             Self::Mrn(n) => n.write_bytes(data).await,
+        }
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        match self {
+            Self::Mrl(l) => l.write_stream(stream, config).await,
+            Self::Mrn(n) => n.write_stream(stream, config).await,
         }
     }
 

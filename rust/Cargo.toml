@@ -41,6 +41,13 @@ sha2 = "0.10"
 hmac = "0.12"
 hex = "0.4"
 
+# Streaming buffers, zero-copy mmap, and Apache Arrow IPC columnar memory/cache
+bytes = "1"
+memmap2 = "0.9"
+arrow-array = "54"
+arrow-schema = "54"
+arrow-ipc = { version = "54", default-features = false }
+
 # Pure-Rust local ML inference (Candle) & tokenization
 candle-core = "0.9"
 candle-transformers = "0.9"

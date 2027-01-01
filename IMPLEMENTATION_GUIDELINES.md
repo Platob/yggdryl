@@ -42,16 +42,21 @@ Every contribution to **Yggdryl** must follow these foundational rules:
     │   ├── error.rs               # Unified `Error` enum & `Result<T>`
     │   ├── config.rs              # `Config`, `CacheConfig`, `SchedulerConfig`, `OptimizationGoal`
     │   ├── uri/                   # Shared `Scheme` + `BaseURI`/`URI`, `BaseURL`/`URL`, `BaseURN`/`URN`
-    │   │   ├── mod.rs             # `BaseURI` (getters/setters/with_*/clone_box/interop/I/O), `URI`, `RawUri`, `Authority`
+    │   │   ├── mod.rs             # `BaseURI` (getters/setters/with_*/create/delete/mmap/streaming/interop), `URI`, `RawUri`, `Authority`
     │   │   ├── scheme.rs          # `Scheme` multi-alias registry & central URI/URL/URN redirector
+    │   │   ├── stream.rs          # `ByteStream`, `StreamBatchConfig`, zero-copy `MappedBytes` (`mmap`/RAM/`Bytes`)
     │   │   ├── local.rs           # Dedicated Disk `Lri`, `Lrl`, `Lrn` (`file://`, `local://`, `fs://`, OS paths)
     │   │   ├── mem.rs             # Dedicated RAM `Mri`, `Mrl`, `Mrn`, `RamStore` (`mem://`, `ram://`, `memory://`, `mrn:`)
     │   │   ├── http.rs            # Full `HttpUri` (`http://`, `https://`, `ws://`, `wss://`, `hf://`, `huggingface://`)
     │   │   ├── url.rs             # `BaseURL`, `URL` (`Lrl | Mrl | Arl | Http`)
     │   │   └── urn.rs             # `BaseURN`, `URN` (`Lrn | Mrn | Arn | Rfc`), `RfcUrn`
+    │   ├── memory/                # Scalable tiered DRAM + Apache Arrow IPC AI memory
+    │   │   ├── mod.rs             # `.cache/yggdryl/{ai,dram}`, `ContextCategory`, `classify_context`, embeddings
+    │   │   ├── dram.rs            # `DramPool` (GPU/RAM/CPU/Disk auto-spilling, mmap, dedicated GC)
+    │   │   └── arrow_store.rs     # `ArrowMemoryStore` (Arrow IPC caching, similarity recall, async auto-compaction)
     │   ├── aws/                   # Dedicated AWS provider module
     │   │   ├── mod.rs
-    │   │   ├── uri.rs             # `Ari`, `Arn`, `Arl` (AWS identifiers + SigV4 byte I/O)
+    │   │   ├── uri.rs             # `Ari`, `Arn`, `Arl` (AWS identifiers + SigV4 streaming byte I/O)
     │   │   ├── config.rs          # `AwsConfig`, `AwsBackend`
     │   │   ├── sigv4.rs           # `AwsSigV4` pure-Rust signer (`sign_uri(&dyn BaseURI)`)
     │   │   ├── source.rs          # `AwsSource` (S3 cached artifacts + Bedrock/SageMaker)
@@ -66,7 +71,7 @@ Every contribution to **Yggdryl** must follow these foundational rules:
     │   ├── model/                 # `BaseModel`, `ModelSpec`, `ModelLocation`, `Model`, `ModelPresets`, `ModelRegistry`
     │   ├── llm/                   # `BaseLlm`, chat/generation types, `format_prompt`, `Llm`
     │   ├── engine/                # `BaseEngine`, `LocalEngine` (Candle), `AwsEngine`, live adaptive `Engine`
-    │   └── agent/                 # `BaseAgent`, `BaseTool`, `Agent`, built-in safe tools
+    │   └── agent/                 # `BaseAgent`, `BaseTool`, `Agent`, `MoeRouter`, `SelfImprover`, built-in safe tools
     ├── tests/                     # Isolated core tests per domain + real light-model E2E test
     └── cli/                       # Isolated CLI crate (`yggdryl-cli` -> `yggdryl` binary)
         ├── Cargo.toml

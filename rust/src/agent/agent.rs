@@ -8,18 +8,24 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::agent::{
-    AgentAction, AgentContext, AgentResponse, AgentState, BaseAgent, BaseTool, ToolCall, ToolResult,
+    AgentAction, AgentContext, AgentResponse, AgentState, BaseAgent, BaseTool, MoeRouter,
+    ToolCall, ToolResult,
 };
 use crate::engine::StreamCallback;
 use crate::error::Result;
 use crate::llm::{BaseLlm, ChatMessage, GenerationConfig, GenerationRequest, TokenUsage};
+use crate::memory::{ArrowMemoryStore, DramPool, classify_context};
 
-/// Primary generic `Agent` managing conversation memory, compaction, and tool execution.
+/// Primary generic `Agent` managing conversation memory, Arrow IPC persistence,
+/// Mixture-of-Experts categorization, compaction, and tool execution.
 pub struct Agent {
     name: String,
     session_id: String,
     llm: Arc<dyn BaseLlm>,
     tools: HashMap<String, Arc<dyn BaseTool>>,
+    memory: Option<Arc<ArrowMemoryStore>>,
+    dram: Option<Arc<DramPool>>,
+    moe: Option<Arc<MoeRouter>>,
     generation_config: RwLock<GenerationConfig>,
     system_prompt: tokio::sync::RwLock<String>,
     history: tokio::sync::RwLock<Vec<ChatMessage>>,
@@ -41,6 +47,9 @@ impl Agent {
             session_id: uuid::Uuid::new_v4().to_string(),
             llm,
             tools: HashMap::new(),
+            memory: None,
+            dram: None,
+            moe: None,
             generation_config: RwLock::new(GenerationConfig::default()),
             system_prompt: tokio::sync::RwLock::new(system_prompt.into()),
             history: tokio::sync::RwLock::new(Vec::new()),
@@ -53,6 +62,24 @@ impl Agent {
     /// Registers a `BaseTool` that the agent may invoke autonomously.
     pub fn with_tool(mut self, tool: Arc<dyn BaseTool>) -> Self {
         self.tools.insert(tool.name().to_string(), tool);
+        self
+    }
+
+    /// Attaches a persistent Apache Arrow IPC `ArrowMemoryStore` (`.cache/yggdryl/ai`).
+    pub fn with_memory(mut self, memory: Arc<ArrowMemoryStore>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// Attaches a scalable auto-spilling `DramPool` (`.cache/yggdryl/dram`).
+    pub fn with_dram(mut self, dram: Arc<DramPool>) -> Self {
+        self.dram = Some(dram);
+        self
+    }
+
+    /// Attaches a Mixture-of-Experts `MoeRouter`.
+    pub fn with_moe(mut self, moe: Arc<MoeRouter>) -> Self {
+        self.moe = Some(moe);
         self
     }
 
@@ -185,6 +212,27 @@ impl Agent {
             }
             self.set_state(AgentState::Idle);
 
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let category = classify_context(user_input);
+
+            if let Some(moe) = &self.moe {
+                let quality = if resp.content.trim().is_empty() { 0.2 } else { 0.85 };
+                moe.record_outcome(
+                    category,
+                    latency_ms,
+                    total_usage.completion_tokens,
+                    quality,
+                );
+            }
+            if let Some(mem) = &self.memory {
+                let entry = format!("User: {} | Assistant: {}", user_input.trim(), resp.content.trim());
+                let _ = mem.remember(&entry, Some(category), 0.7, None).await;
+            }
+            if let Some(dram) = &self.dram {
+                let key = format!("session_{}_last_{}", self.session_id, category.as_str());
+                let _ = dram.put(&key, resp.content.as_bytes(), Some(1800)).await;
+            }
+
             let action = if collected_tool_results.is_empty() {
                 AgentAction::Respond {
                     content: resp.content.clone(),
@@ -202,7 +250,7 @@ impl Agent {
                 model_id: resp.model_id,
                 target: resp.target,
                 usage: total_usage,
-                latency_ms: started.elapsed().as_millis() as u64,
+                latency_ms,
                 cached: resp.cached,
             });
         }

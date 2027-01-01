@@ -602,12 +602,46 @@ impl BaseURI for URN {
         }
     }
 
+    async fn read_mmap(&self) -> Result<crate::uri::MappedBytes> {
+        match self {
+            Self::Lrn(v) => v.read_mmap().await,
+            Self::Mrn(v) => v.read_mmap().await,
+            Self::Arn(v) => v.read_mmap().await,
+            Self::Rfc(v) => v.read_mmap().await,
+        }
+    }
+
+    async fn read_stream(
+        &self,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<crate::uri::ByteStream> {
+        match self {
+            Self::Lrn(v) => v.read_stream(config).await,
+            Self::Mrn(v) => v.read_stream(config).await,
+            Self::Arn(v) => v.read_stream(config).await,
+            Self::Rfc(v) => v.read_stream(config).await,
+        }
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         match self {
             Self::Lrn(v) => v.write_bytes(data).await,
             Self::Mrn(v) => v.write_bytes(data).await,
             Self::Arn(v) => v.write_bytes(data).await,
             Self::Rfc(v) => v.write_bytes(data).await,
+        }
+    }
+
+    async fn write_stream(
+        &self,
+        stream: crate::uri::ByteStream,
+        config: &crate::uri::StreamBatchConfig,
+    ) -> Result<u64> {
+        match self {
+            Self::Lrn(v) => v.write_stream(stream, config).await,
+            Self::Mrn(v) => v.write_stream(stream, config).await,
+            Self::Arn(v) => v.write_stream(stream, config).await,
+            Self::Rfc(v) => v.write_stream(stream, config).await,
         }
     }
 

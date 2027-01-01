@@ -7,11 +7,14 @@ use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
 use yggdryl::Runtime;
-use yggdryl::agent::BaseAgent;
+use yggdryl::agent::{BaseAgent, MoeRouter, RefinementConfig, SelfImprover};
 use yggdryl::cache::BaseCache;
 use yggdryl::engine::{BaseEngine, Engine, StreamCallback};
 use yggdryl::error::{Error, Result};
+use yggdryl::memory::{ArrowMemoryStore, DramPool};
 use yggdryl::model::ModelRegistry;
+use yggdryl::source::SourceRouter;
+use yggdryl::uri::URL;
 
 use crate::commands::{ShellCommand, help_text, parse_command};
 
@@ -32,6 +35,11 @@ pub struct Shell {
     registry: Arc<ModelRegistry>,
     cache: Arc<dyn BaseCache>,
     engine: Option<Arc<Engine>>,
+    dram: Option<Arc<DramPool>>,
+    memory: Option<Arc<ArrowMemoryStore>>,
+    moe: Option<Arc<MoeRouter>>,
+    improver: Option<Arc<SelfImprover>>,
+    source: Option<Arc<SourceRouter>>,
 }
 
 impl Shell {
@@ -47,17 +55,27 @@ impl Shell {
             registry,
             cache,
             engine,
+            dram: None,
+            memory: None,
+            moe: None,
+            improver: None,
+            source: None,
         }
     }
 
     /// Creates a `Shell` directly from a core `Runtime`.
     pub fn from_runtime(runtime: Runtime) -> Self {
-        Self::new(
-            runtime.agent,
-            runtime.registry,
-            runtime.cache,
-            Some(runtime.engine),
-        )
+        Self {
+            agent: runtime.agent,
+            registry: runtime.registry,
+            cache: runtime.cache,
+            engine: Some(runtime.engine),
+            dram: Some(runtime.dram),
+            memory: Some(runtime.memory),
+            moe: Some(runtime.moe),
+            improver: Some(runtime.improver),
+            source: Some(runtime.source),
+        }
     }
 
     /// Renders the startup banner summarizing active model, hardware tier, and live goal.
@@ -250,6 +268,149 @@ impl Shell {
                     }
                     out
                 }
+            }
+
+            ShellCommand::Memory { compact } => {
+                if let Some(mem) = &self.memory {
+                    if compact {
+                        let rep = mem.compact_async().await?;
+                        format!(
+                            "Arrow IPC Memory Compacted:\n  Records : {} -> {} (dedup={}, condensed={})\n  DRAM Arc: {}\n  Written : {} bytes",
+                            rep.records_before,
+                            rep.records_after,
+                            rep.deduplicated,
+                            rep.condensed,
+                            rep.archived_to_dram,
+                            rep.arrow_bytes_written
+                        )
+                    } else {
+                        let s = mem.stats();
+                        let cats = if s.by_category.is_empty() {
+                            "none".to_string()
+                        } else {
+                            s.by_category
+                                .iter()
+                                .map(|(k, v)| format!("{k}={v}"))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        };
+                        format!(
+                            "Arrow IPC AI Memory:\n  URI        : {}\n  Records    : {} (~{} tokens)\n  Categories : {}\n  Compactions: {}\n  Arrow File : {} bytes",
+                            s.storage_uri,
+                            s.total_records,
+                            s.total_tokens,
+                            cats,
+                            s.compactions,
+                            s.last_arrow_bytes
+                        )
+                    }
+                } else {
+                    "Arrow IPC memory requires Runtime initialization.".to_string()
+                }
+            }
+
+            ShellCommand::Dram { gc } => {
+                if let Some(dram) = &self.dram {
+                    if gc {
+                        let rep = dram.gc().await?;
+                        format!(
+                            "DRAM GC Complete:\n  Expired  : {}\n  Evicted  : {}\n  Orphans  : {}\n  Reclaimed: {} bytes",
+                            rep.expired_removed,
+                            rep.evicted_for_budget,
+                            rep.orphans_swept,
+                            rep.reclaimed_bytes
+                        )
+                    } else {
+                        let s = dram.stats();
+                        format!(
+                            "Tiered Auto-Spilling DRAM Pool:\n  Dir       : {}\n  GPU Budget: {:.1} MiB\n  RAM Tier  : {:.2} MiB / {:.1} MiB ({} entries)\n  Disk DRAM : {:.2} MiB / {:.1} MiB ({} entries)\n  Spills/Pro: {}/{} | GC Runs: {} ({} bytes reclaimed)",
+                            dram.dram_dir().display(),
+                            s.gpu_budget_bytes as f64 / (1024.0 * 1024.0),
+                            s.ram_used_bytes as f64 / (1024.0 * 1024.0),
+                            s.ram_cap_bytes as f64 / (1024.0 * 1024.0),
+                            s.ram_entries,
+                            s.disk_used_bytes as f64 / (1024.0 * 1024.0),
+                            s.disk_cap_bytes as f64 / (1024.0 * 1024.0),
+                            s.disk_entries,
+                            s.total_spills,
+                            s.total_promotions,
+                            s.gc_runs,
+                            s.gc_reclaimed_bytes
+                        )
+                    }
+                } else {
+                    "DRAM pool requires Runtime initialization.".to_string()
+                }
+            }
+
+            ShellCommand::Experts => {
+                if let Some(moe) = &self.moe {
+                    let mut lines = vec!["Mixture-of-Experts Router:".to_string()];
+                    for snap in moe.snapshots() {
+                        lines.push(format!(
+                            "  - {:<17} expert={:<16} reqs={:<4} ema_lat={:>6.0}ms qual={:.2} models={:?}",
+                            snap.profile.category.as_str(),
+                            snap.profile.name,
+                            snap.telemetry.requests,
+                            snap.telemetry.ema_latency_ms,
+                            snap.telemetry.ema_quality,
+                            snap.profile.preferred_models
+                        ));
+                    }
+                    lines.join("\n")
+                } else {
+                    "Mixture-of-Experts router requires Runtime initialization.".to_string()
+                }
+            }
+
+            ShellCommand::Improve {
+                model_id,
+                target_url,
+            } => {
+                let Some(improver) = &self.improver else {
+                    return Ok(ShellOutput {
+                        text: "SelfImprover requires Runtime initialization.".to_string(),
+                        footer: None,
+                        should_exit: false,
+                    });
+                };
+                let Some(source) = &self.source else {
+                    return Ok(ShellOutput {
+                        text: "SourceRouter required for /improve.".to_string(),
+                        footer: None,
+                        should_exit: false,
+                    });
+                };
+                let id = match model_id {
+                    Some(m) => m,
+                    None => self.agent.context().await.model_id,
+                };
+                let model = self.registry.get(&id)?;
+                let artifact = source.resolve_any(model.spec(), None).await?;
+                let weights_path = artifact.weights_path.ok_or_else(|| {
+                    Error::Engine(format!("model '{id}' has no local weight artifact to refine"))
+                })?;
+                let src_url = URL::from_local_path(&weights_path);
+                let dst_url = match target_url {
+                    Some(u) => URL::parse(&u)?,
+                    None => SelfImprover::default_refined_url(&id),
+                };
+                let rep = improver
+                    .refine_gguf_model(&id, &src_url, &dst_url, &RefinementConfig::default())
+                    .await?;
+                format!(
+                    "Self-Improvement Model Refinement Complete:\n  Model ID   : {}\n  Source     : {}\n  Target URL : {}\n  Tensors    : {}\n  Footprint  : {:.2} MiB f32 -> {:.2} MiB Arrow IPC ({:.2}x shrink)\n  Sparsity   : {:.1}% | Cosine Sim: {:.4} | RMSE: {:.5}",
+                    rep.refined_model_id,
+                    rep.source_url,
+                    rep.target_url,
+                    rep.tensors_refined,
+                    rep.original_f32_bytes as f64 / (1024.0 * 1024.0),
+                    rep.refined_bytes as f64 / (1024.0 * 1024.0),
+                    rep.compression_ratio,
+                    rep.mean_sparsity * 100.0,
+                    rep.mean_cosine_similarity,
+                    rep.mean_rmse
+                )
             }
 
             ShellCommand::Goal(goal_opt) => {

@@ -5,16 +5,20 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
+use bytes::Bytes;
+use futures_util::{StreamExt, stream};
+use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::{Error, Result};
 use crate::uri::{
-    Authority, BaseURI, BaseURL, BaseURN, RawUri, Scheme, URI, URL, URN,
-    encode_canonical_segments, is_native_local_path, normalize_dot_segments, percent_decode,
-    sanitize_path_segment,
+    Authority, BaseURI, BaseURL, BaseURN, ByteStream, MappedBytes, RawUri, Scheme,
+    StreamBatchConfig, URI, URL, URN, encode_canonical_segments, is_native_local_path,
+    normalize_dot_segments, percent_decode, sanitize_path_segment,
 };
 
 /// **LRL** — Dedicated Disk Local Resource Locator addressing bytes on the local filesystem.
@@ -341,6 +345,38 @@ impl BaseURI for Lrl {
         Ok(tokio::fs::read(&path).await?)
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        let path = self.to_path()?;
+        let file = std::fs::File::open(&path)?;
+        let len = file.metadata()?.len();
+        if len == 0 {
+            return Ok(MappedBytes::Owned(Bytes::new()));
+        }
+        // SAFETY: Read-only mmap over a file whose writes use atomic temp-file + rename.
+        let mmap = unsafe { Mmap::map(&file)? };
+        Ok(MappedBytes::Mmap(Arc::new(mmap)))
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        let cfg = config.sanitized();
+        if cfg.use_mmap {
+            return Ok(self.read_mmap().await?.into_stream(&cfg));
+        }
+        let path = self.to_path()?;
+        let file = tokio::fs::File::open(&path).await?;
+        let batch = cfg.batch_bytes;
+        Ok(Box::pin(stream::unfold(
+            (file, vec![0u8; batch]),
+            move |(mut f, mut buf)| async move {
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => Some((Ok(Bytes::copy_from_slice(&buf[..n])), (f, buf))),
+                    Err(e) => Some((Err(Error::Io(e)), (f, buf))),
+                }
+            },
+        )))
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let path = self.to_path()?;
         if let Some(parent) = path.parent() {
@@ -357,6 +393,47 @@ impl BaseURI for Lrl {
         }
         tokio::fs::rename(&tmp, &path).await?;
         Ok(())
+    }
+
+    async fn write_stream(&self, mut stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        let cfg = config.sanitized();
+        let path = self.to_path()?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut total: u64 = 0;
+        let mut batch_count: usize = 0;
+
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(e) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&tmp).await;
+                    return Err(e);
+                }
+            };
+            if let Err(e) = file.write_all(&chunk).await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(Error::Io(e));
+            }
+            total += chunk.len() as u64;
+            batch_count += 1;
+            if batch_count.is_multiple_of(cfg.flush_every_batches) {
+                file.flush().await?;
+            }
+        }
+        file.flush().await?;
+        file.sync_all().await?;
+        drop(file);
+        if path.exists() {
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+        tokio::fs::rename(&tmp, &path).await?;
+        Ok(total)
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -606,8 +683,20 @@ impl BaseURI for Lrn {
         self.to_lrl().read_bytes().await
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        self.to_lrl().read_mmap().await
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        self.to_lrl().read_stream(config).await
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         self.to_lrl().write_bytes(data).await
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        self.to_lrl().write_stream(stream, config).await
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -846,10 +935,31 @@ impl BaseURI for Lri {
         }
     }
 
+    async fn read_mmap(&self) -> Result<MappedBytes> {
+        match self {
+            Self::Lrl(l) => l.read_mmap().await,
+            Self::Lrn(n) => n.read_mmap().await,
+        }
+    }
+
+    async fn read_stream(&self, config: &StreamBatchConfig) -> Result<ByteStream> {
+        match self {
+            Self::Lrl(l) => l.read_stream(config).await,
+            Self::Lrn(n) => n.read_stream(config).await,
+        }
+    }
+
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         match self {
             Self::Lrl(l) => l.write_bytes(data).await,
             Self::Lrn(n) => n.write_bytes(data).await,
+        }
+    }
+
+    async fn write_stream(&self, stream: ByteStream, config: &StreamBatchConfig) -> Result<u64> {
+        match self {
+            Self::Lrl(l) => l.write_stream(stream, config).await,
+            Self::Lrn(n) => n.write_stream(stream, config).await,
         }
     }
 

@@ -1,6 +1,8 @@
 //! Agent & Tool abstractions (`BaseAgent`, `BaseTool`), concrete `Agent`, and built-in tools.
 
 pub mod agent;
+pub mod moe;
+pub mod self_improve;
 pub mod tools;
 
 use async_trait::async_trait;
@@ -12,6 +14,10 @@ use crate::error::Result;
 use crate::llm::{ChatMessage, TokenUsage};
 
 pub use agent::Agent;
+pub use moe::{ExpertDecision, ExpertProfile, ExpertSnapshot, ExpertTelemetry, MoeRouter};
+pub use self_improve::{
+    QuantBits, RefinedTensor, RefinementConfig, RefinementReport, SelfImprover,
+};
 pub use tools::{CacheStatsTool, CalculatorTool, ListDirTool, ReadFileTool, SystemInfoTool};
 
 /// Lifecycle state of an agent.
