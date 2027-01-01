@@ -54,9 +54,11 @@ impl ShellHelper {
 
     fn arg_candidates(&self, cmd: &str) -> Vec<String> {
         match cmd {
-            "model" | "use" | "m" | "improve" | "refine" | "shrink" => self.model_ids(),
+            "model" | "use" | "m" | "improve" | "refine" | "shrink" | "finetune" | "ft" => {
+                self.model_ids()
+            }
             "goal" | "optimize" | "route" => GOALS.iter().map(|s| s.to_string()).collect(),
-            "tune" | "config" | "gen" => vec![
+            "tune" | "gen" => vec![
                 "precise".to_string(),
                 "balanced".to_string(),
                 "creative".to_string(),
@@ -64,10 +66,33 @@ impl ShellHelper {
                 "tokens".to_string(),
                 "reset".to_string(),
             ],
+            "config" | "cfg" | "settings" => vec![
+                "show".to_string(),
+                "set".to_string(),
+                "save".to_string(),
+                "reset".to_string(),
+            ],
             "cache" => vec!["clear".to_string()],
             "memory" | "mem" | "ai" => vec!["compact".to_string()],
             "dram" | "spill" => vec!["gc".to_string()],
             "help" | "h" | "?" => COMMAND_SPECS.iter().map(|s| s.name.to_string()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn second_arg_candidates(&self, cmd: &str, first_arg: &str) -> Vec<String> {
+        match (cmd, first_arg) {
+            ("config" | "cfg" | "settings", "set") => yggdryl::config::CONFIG_KEYS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            ("improve" | "refine" | "shrink" | "finetune" | "ft", _) => vec![
+                "yggdryl_tuned".to_string(),
+                "balanced".to_string(),
+                "compact".to_string(),
+                "ultra_shrink".to_string(),
+                "high_fidelity".to_string(),
+            ],
             _ => Vec::new(),
         }
     }
@@ -119,7 +144,7 @@ impl Completer for ShellHelper {
             return Ok((leading_ws, matches));
         }
 
-        // Completing the argument after `/cmd `
+        // Completing arguments after `/cmd `
         let Some(space_idx) = after_slash.find(char::is_whitespace) else {
             return Ok((pos, Vec::new()));
         };
@@ -128,9 +153,26 @@ impl Completer for ShellHelper {
         let arg_trimmed = arg_part.trim_start();
         let arg_start = leading_ws + 1 + space_idx + (arg_part.len() - arg_trimmed.len());
 
-        // Only complete the first argument token
-        if arg_trimmed.contains(char::is_whitespace) {
-            return Ok((pos, Vec::new()));
+        // Second argument token (e.g. `/config set <TAB>` or `/finetune smollm2-135m-q4 <TAB>`)
+        if let Some(sp2) = arg_trimmed.find(char::is_whitespace) {
+            let first = arg_trimmed[..sp2].to_ascii_lowercase();
+            let rest2 = &arg_trimmed[sp2..];
+            let second_trimmed = rest2.trim_start();
+            if second_trimmed.contains(char::is_whitespace) {
+                return Ok((pos, Vec::new()));
+            }
+            let second_start = arg_start + sp2 + (rest2.len() - second_trimmed.len());
+            let needle = second_trimmed.to_ascii_lowercase();
+            let matches: Vec<Pair> = self
+                .second_arg_candidates(&cmd, &first)
+                .into_iter()
+                .filter(|c| c.to_ascii_lowercase().starts_with(&needle))
+                .map(|c| Pair {
+                    display: c.clone(),
+                    replacement: c,
+                })
+                .collect();
+            return Ok((second_start, matches));
         }
 
         let needle = arg_trimmed.to_ascii_lowercase();

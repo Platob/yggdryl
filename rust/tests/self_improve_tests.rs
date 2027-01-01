@@ -146,6 +146,7 @@ async fn self_improver_refines_shrinks_vectors_stores_arrow_url_and_exports() {
         block_size: 32,
         max_tensors: 8,
         stream_batch: StreamBatchConfig::small(),
+        ..RefinementConfig::default()
     };
 
     let report = improver
@@ -202,4 +203,159 @@ async fn self_improver_refines_shrinks_vectors_stores_arrow_url_and_exports() {
         target_url.read_bytes().await.unwrap()
     );
     assert!(export_url.delete().await.unwrap());
+}
+
+#[tokio::test]
+async fn unified_config_persists_via_url_and_supports_dot_key_editing() {
+    use yggdryl::agent::RefinementPreset;
+    use yggdryl::config::{Config, OptimizationGoal};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_url = URL::from_local_path(&tmp.path().join("yggdryl-config.json"));
+
+    let mut cfg = Config::default();
+    assert!(cfg.set_field("scheduler.goal", "low_latency").is_ok());
+    assert!(cfg.set_field("generation.temperature", "0.25").is_ok());
+    assert!(cfg.set_field("generation.max_tokens", "512").is_ok());
+    assert!(cfg.set_field("refinement.preset", "compact").is_ok());
+    assert!(cfg.set_field("refinement.prune_threshold", "0.03").is_ok());
+    assert!(cfg.set_field("dram.ram_soft_ratio", "0.65").is_ok());
+
+    cfg.save_to_url(&cfg_url).await.unwrap();
+    let loaded = Config::load_from_url(&cfg_url).await.unwrap();
+
+    assert_eq!(loaded.scheduler.goal, OptimizationGoal::LowLatency);
+    assert!((loaded.generation.temperature - 0.25).abs() < 1e-6);
+    assert_eq!(loaded.generation.max_tokens, 512);
+    assert_eq!(loaded.refinement.preset, RefinementPreset::Compact);
+    assert_eq!(loaded.refinement.quant_bits, QuantBits::Q3K);
+    assert!((loaded.refinement.prune_threshold - 0.03).abs() < 1e-6);
+    assert!((loaded.dram.ram_soft_ratio - 0.65).abs() < 1e-6);
+}
+
+#[tokio::test]
+async fn self_improver_rewrites_shrinks_runnable_gguf_with_embedded_project_knowledge() {
+    use std::io::Cursor;
+    use candle_core::quantized::{GgmlDType, QTensor, gguf_file};
+    use candle_core::{Device, Tensor};
+    use yggdryl::agent::{RefinementPreset, YggdrylProjectProfile};
+
+    let tmp = TempDir::new().unwrap();
+    let mem = Arc::new(
+        ArrowMemoryStore::open(
+            URI::from(Lrl::from_path(&tmp.path().join("ai").join("gguf_mem.arrow"))),
+            ArrowMemoryConfig::default(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let registry = Arc::new(ModelRegistry::with_presets());
+    let moe = MoeRouter::with_defaults();
+    let improver = SelfImprover::new(Arc::clone(&mem), Arc::clone(&registry));
+
+    // Create a valid synthetic F32 GGUF with a norm layer (sensitive), embedding layer, and FFN layer
+    let norm_vals: Vec<f32> = (0..64).map(|i| 1.0 + (i as f32) * 0.001).collect();
+    let emb_vals: Vec<f32> = (0..16 * 64)
+        .map(|i| ((i as f32) * 0.07).sin() * 0.5)
+        .collect();
+    let ffn_vals: Vec<f32> = (0..64 * 256)
+        .map(|i| {
+            if i % 8 == 0 {
+                0.0005
+            } else {
+                ((i as f32) * 0.03).cos() * 0.7
+            }
+        })
+        .collect();
+
+    let qt_norm = QTensor::quantize(
+        &Tensor::from_vec(norm_vals, (64,), &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let qt_emb = QTensor::quantize(
+        &Tensor::from_vec(emb_vals, (16, 64), &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+    let qt_ffn = QTensor::quantize(
+        &Tensor::from_vec(ffn_vals, (64, 256), &Device::Cpu).unwrap(),
+        GgmlDType::F32,
+    )
+    .unwrap();
+
+    let arch_val = gguf_file::Value::String("llama".to_string());
+    let mut raw_gguf = Cursor::new(Vec::new());
+    gguf_file::write(
+        &mut raw_gguf,
+        &[("general.architecture", &arch_val)],
+        &[
+            ("blk.0.attn_norm.weight", &qt_norm),
+            ("token_embd.weight", &qt_emb),
+            ("blk.0.ffn_gate.weight", &qt_ffn),
+        ],
+    )
+    .unwrap();
+
+    let src_gguf_path = tmp.path().join("base.gguf");
+    std::fs::write(&src_gguf_path, raw_gguf.into_inner()).unwrap();
+    let src_url = URL::from_local_path(&src_gguf_path);
+
+    let dst_gguf_path = tmp.path().join("models").join("yggdryl-local-q4.gguf");
+    let dst_arrow_path = tmp.path().join("models").join("yggdryl-local-q4.arrow");
+    let dst_gguf_url = URL::from_local_path(&dst_gguf_path);
+    let dst_arrow_url = URL::from_local_path(&dst_arrow_path);
+
+    let cfg = RefinementPreset::YggdrylTuned.to_config();
+    let report = improver
+        .rewrite_and_shrink_gguf(
+            "demo-base",
+            "yggdryl-local-q4",
+            &src_url,
+            None,
+            &dst_gguf_url,
+            &dst_arrow_url,
+            None,
+            &cfg,
+            Some(&moe),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.refined_model_id, "yggdryl-local-q4");
+    assert_eq!(report.total_gguf_tensors, 3);
+    assert_eq!(report.tensors_refined, 2); // norm preserved, emb + ffn refined & shrunk
+    assert!(report.project_knowledge_embedded);
+    assert!(
+        report.gguf_shrink_ratio > 3.0,
+        "F32 GGUF -> Q4_0 GGUF must shrink significantly (got {:.2}x)",
+        report.gguf_shrink_ratio
+    );
+    assert!(
+        report.mean_cosine_similarity > 0.98,
+        "rewritten GGUF must preserve fidelity (got {:.4})",
+        report.mean_cosine_similarity
+    );
+
+    // Verify rewritten GGUF is a valid GGUF with embedded `yggdryl.project.system_prompt`
+    let embedded_prompt = SelfImprover::read_gguf_project_prompt(&dst_gguf_path)
+        .expect("embedded project system prompt");
+    assert_eq!(embedded_prompt, YggdrylProjectProfile::system_prompt());
+
+    // Verify model registered & prioritized in MoeRouter
+    assert!(registry.get("yggdryl-local-q4").is_ok());
+    let coding_expert = moe
+        .snapshots()
+        .into_iter()
+        .find(|s| s.profile.category == ContextCategory::Coding)
+        .unwrap();
+    assert_eq!(
+        coding_expert
+            .profile
+            .preferred_models
+            .first()
+            .map(String::as_str),
+        Some("yggdryl-local-q4")
+    );
 }

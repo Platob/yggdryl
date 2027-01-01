@@ -16,7 +16,8 @@ use crate::llm::{ChatMessage, TokenUsage};
 pub use agent::Agent;
 pub use moe::{ExpertDecision, ExpertProfile, ExpertSnapshot, ExpertTelemetry, MoeRouter};
 pub use self_improve::{
-    QuantBits, RefinedTensor, RefinementConfig, RefinementReport, SelfImprover,
+    PROJECT_MODEL_ID, QuantBits, RefinedModelManifest, RefinedTensor, RefinementConfig,
+    RefinementPreset, RefinementReport, SelfImprover, YggdrylProjectProfile,
 };
 pub use tools::{CacheStatsTool, CalculatorTool, ListDirTool, ReadFileTool, SystemInfoTool};
 

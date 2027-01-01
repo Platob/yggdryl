@@ -277,7 +277,6 @@ impl BaseEngine for LocalEngine {
                 let input = Tensor::new(prompt_ids.as_slice(), &device)?.unsqueeze(0)?;
                 let logits = weights.forward(&input, 0)?.squeeze(0)?;
 
-                let mut all_tokens = prompt_ids;
                 let mut generated_ids: Vec<u32> = Vec::with_capacity(config.max_tokens);
                 let mut emitted_text = String::new();
                 let mut finish_reason = FinishReason::Length;
@@ -291,7 +290,6 @@ impl BaseEngine for LocalEngine {
                     }
 
                     generated_ids.push(next_token);
-                    all_tokens.push(next_token);
 
                     let decoded_so_far = tokenizer_arc
                         .decode(&generated_ids, true)
@@ -339,12 +337,14 @@ impl BaseEngine for LocalEngine {
                     let next_input = Tensor::new(&[next_token], &device)?.unsqueeze(0)?;
                     let logits = weights.forward(&next_input, prompt_len + step)?.squeeze(0)?;
 
-                    let logits = if (config.repeat_penalty - 1.0).abs() > f32::EPSILON {
-                        let start_at = all_tokens.len().saturating_sub(config.repeat_last_n);
+                    let logits = if (config.repeat_penalty - 1.0).abs() > f32::EPSILON
+                        && !generated_ids.is_empty()
+                    {
+                        let start_at = generated_ids.len().saturating_sub(config.repeat_last_n);
                         candle_transformers::utils::apply_repeat_penalty(
                             &logits,
                             config.repeat_penalty,
-                            &all_tokens[start_at..],
+                            &generated_ids[start_at..],
                         )?
                     } else {
                         logits

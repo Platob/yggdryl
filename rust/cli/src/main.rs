@@ -85,10 +85,12 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    let mut config = Config::default();
+    // Load persisted unified core Config (`~/.cache/yggdryl/config.json`) + env overrides.
+    let mut config = Config::load_or_default();
 
     if let Some(model) = cli.model {
         config.default_model = model;
+        config.auto_activate_project_model = false;
     }
     if let Some(goal_str) = cli.goal {
         config.scheduler.goal = goal_str
@@ -167,6 +169,37 @@ async fn run() -> Result<()> {
                 if resp.cached { " · cached" } else { "" }
             );
             eprintln!("{}", theme.dim(&footer));
+        }
+        Commands::Finetune {
+            base_model,
+            preset,
+            save,
+        } => {
+            let spinner = Spinner::start(
+                format!("Rewriting, shrinking & pre-integrating '{base_model}' ({preset})..."),
+                theme.color,
+            );
+            let shell = Shell::from_runtime(runtime).with_theme(theme);
+            let cmd = format!("/finetune {base_model} {preset}");
+            let out = shell.handle_line(&cmd, None).await?;
+            spinner.stop();
+            println!("{}", out.text);
+            if save {
+                let saved = shell.handle_line("/config save", None).await?;
+                println!("{}", saved.text);
+            }
+        }
+        Commands::Config { args } => {
+            let cmd = if args.is_empty() {
+                "/config".to_string()
+            } else {
+                format!("/config {}", args.join(" "))
+            };
+            let out = Shell::from_runtime(runtime)
+                .with_theme(theme)
+                .handle_line(&cmd, None)
+                .await?;
+            println!("{}", out.text);
         }
         Commands::Doctor => {
             let out = Shell::from_runtime(runtime)

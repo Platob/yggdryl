@@ -314,4 +314,19 @@ impl MoeRouter {
             })
             .collect()
     }
+
+    /// Promotes `model_id` (e.g. `yggdryl-local-q4`) to the front of every expert's
+    /// preferred model list without duplicating existing entries.
+    pub fn prioritize_model(&self, model_id: &str) {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.profiles.write() {
+            for profile in guard.values_mut() {
+                profile.preferred_models.retain(|m| m != trimmed);
+                profile.preferred_models.insert(0, trimmed.to_string());
+            }
+        }
+    }
 }

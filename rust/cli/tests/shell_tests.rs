@@ -82,6 +82,20 @@ fn slash_command_parser_recognizes_all_commands_and_suggests_typos() {
     assert_eq!(parse_command("/guide"), Some(ShellCommand::Guide));
     assert_eq!(parse_command("/doctor"), Some(ShellCommand::Doctor));
     assert_eq!(parse_command("/retry"), Some(ShellCommand::Retry));
+    assert_eq!(parse_command("/undo"), Some(ShellCommand::Undo));
+    assert_eq!(
+        parse_command("/finetune compact"),
+        Some(ShellCommand::FineTune {
+            base_model: None,
+            preset: Some("compact".to_string()),
+        })
+    );
+    assert_eq!(
+        parse_command("/config set refinement.preset compact"),
+        Some(ShellCommand::Config(Some(
+            "set refinement.preset compact".to_string()
+        )))
+    );
     assert_eq!(parse_command("/compact"), Some(ShellCommand::Memory { compact: true }));
     assert_eq!(
         parse_command("/uri s3a://bucket/dir//file.gguf"),
@@ -139,6 +153,13 @@ fn shell_helper_completes_commands_models_goals_and_provides_ghost_hints() {
         .expect("complete /goal low_");
     assert!(pairs.iter().any(|p| p.replacement == "low_latency"));
     assert!(pairs.iter().any(|p| p.replacement == "low_cost"));
+
+    // Second-token `/config set <CONFIG_KEY>` completion
+    let (_, cfg_pairs) = helper
+        .complete("/config set ref", 15, &ctx)
+        .expect("complete /config set ref");
+    assert!(cfg_pairs.iter().any(|p| p.replacement == "refinement.preset"));
+    assert!(cfg_pairs.iter().any(|p| p.replacement == "refinement.quant_bits"));
 
     // Inline ghost hints
     let hint = helper.hint("/mod", 4, &ctx).expect("hint /mod");
@@ -216,6 +237,16 @@ async fn shell_executes_slash_commands_guided_flows_and_chat_turns() {
     // `/retry` replaced the last turn cleanly (no duplicate turns in history!)
     let hist_after_retry = shell.handle_line("/history", None).await.expect("hist");
     assert!(hist_after_retry.text.contains("2 msgs"));
+
+    // Unified `/config` inspection & live dot-key editing
+    let cfg_show = shell.handle_line("/config", None).await.expect("config");
+    assert!(cfg_show.text.contains("Unified Core Configuration"));
+    assert!(cfg_show.text.contains("Refinement"));
+    let cfg_set = shell
+        .handle_line("/config set refinement.preset compact", None)
+        .await
+        .expect("config set");
+    assert!(cfg_set.text.contains("compact"));
 
     // Live generation tuning (`/tune`)
     let tune_info = shell.handle_line("/tune", None).await.expect("tune");

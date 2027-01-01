@@ -96,7 +96,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         name: "tune",
-        aliases: &["config", "gen"],
+        aliases: &["gen"],
         args: "[preset|key val]",
         summary: "Tune temperature/max_tokens live (precise|creative|temp|tokens|reset)",
         example: "/tune precise   or   /tune temp 0.2   or   /tune tokens 512",
@@ -115,7 +115,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         name: "models",
         aliases: &["ls"],
         args: "",
-        summary: "List numbered local (hf) & cloud (aws) models with cache badges",
+        summary: "List numbered local (hf), tuned & cloud (aws) models with badges",
         example: "/models",
         category: CommandCategory::Models,
     },
@@ -124,7 +124,7 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         aliases: &["use", "m"],
         args: "[id|#|prefix]",
         summary: "Show active model or switch by ID, number, or prefix",
-        example: "/model 2   or   /model qwen",
+        example: "/model 1   or   /model yggdryl",
         category: CommandCategory::Models,
     },
     CommandSpec {
@@ -152,14 +152,30 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
         category: CommandCategory::Models,
     },
     CommandSpec {
+        name: "finetune",
+        aliases: &["project-model", "ft"],
+        args: "[base] [preset]",
+        summary: "Build & activate pre-integrated Yggdryl local model (yggdryl-local-q4)",
+        example: "/finetune smollm2-135m-q4 yggdryl_tuned",
+        category: CommandCategory::Models,
+    },
+    CommandSpec {
         name: "improve",
         aliases: &["refine", "shrink"],
-        args: "[model] [url]",
-        summary: "Refine & shrink a model's weights into Arrow IPC at a local or AWS URL",
-        example: "/improve smollm2-135m-q4",
+        args: "[model] [preset] [url]",
+        summary: "Rewrite & shrink a model into runnable GGUF + Arrow IPC (local or AWS URL)",
+        example: "/improve smollm2-135m-q4 compact",
         category: CommandCategory::Models,
     },
     // System, Storage & URIs
+    CommandSpec {
+        name: "config",
+        aliases: &["cfg", "settings"],
+        args: "[show|set|save|reset]",
+        summary: "Inspect, modify, or persist unified core Config (~/.cache/yggdryl/config.json)",
+        example: "/config set refinement.preset compact   or   /config save",
+        category: CommandCategory::System,
+    },
     CommandSpec {
         name: "status",
         aliases: &["st"],
@@ -276,11 +292,19 @@ pub enum ShellCommand {
     Uri(Option<String>),
     /// List Mixture-of-Experts profiles and live per-category telemetry (`/experts`).
     Experts,
-    /// Self-improve & shrink a model into a target URL (`/improve [model_id] [target_url]`).
+    /// Build & activate the pre-integrated Yggdryl project-optimized local model (`/finetune [base] [preset]`).
+    FineTune {
+        base_model: Option<String>,
+        preset: Option<String>,
+    },
+    /// Self-improve, rewrite & shrink a model (`/improve [model_id] [preset] [target_url]`).
     Improve {
         model_id: Option<String>,
+        preset: Option<String>,
         target_url: Option<String>,
     },
+    /// Inspect, modify, or persist unified core `Config` (`/config [show|set <k> <v>|save|reset]`).
+    Config(Option<String>),
     /// Show or set live optimization goal (`/goal [balanced|low_latency|low_cost|max_quality]`).
     Goal(Option<OptimizationGoal>),
     /// Show or update the agent system prompt (`/system [prompt]`).
@@ -375,15 +399,48 @@ pub fn parse_command(input: &str) -> Option<ShellCommand> {
         },
         "uri" | "id" | "inspect" => ShellCommand::Uri(arg.map(ToString::to_string)),
         "experts" | "moe" => ShellCommand::Experts,
-        "improve" | "refine" | "shrink" => {
+        "finetune" | "project-model" | "ft" => {
             let mut toks = arg.unwrap_or("").split_whitespace();
-            let model_id = toks.next().map(ToString::to_string);
-            let target_url = toks.next().map(ToString::to_string);
+            let first = toks.next().map(ToString::to_string);
+            let second = toks.next().map(ToString::to_string);
+            // Allow `/finetune compact` (preset-only) or `/finetune smollm2-135m-q4 compact`
+            let (base_model, preset) = match (&first, &second) {
+                (Some(f), None)
+                    if f.parse::<yggdryl::agent::RefinementPreset>().is_ok()
+                        || f.parse::<yggdryl::agent::QuantBits>().is_ok() =>
+                {
+                    (None, Some(f.clone()))
+                }
+                _ => (first, second),
+            };
+            ShellCommand::FineTune { base_model, preset }
+        }
+        "improve" | "refine" | "shrink" => {
+            let toks: Vec<&str> = arg.unwrap_or("").split_whitespace().collect();
+            let mut model_id: Option<String> = None;
+            let mut preset: Option<String> = None;
+            let mut target_url: Option<String> = None;
+            for tok in toks {
+                if tok.contains("://") || tok.ends_with(".arrow") || tok.ends_with(".gguf") {
+                    target_url = Some(tok.to_string());
+                } else if preset.is_none()
+                    && (tok.parse::<yggdryl::agent::RefinementPreset>().is_ok()
+                        || tok.parse::<yggdryl::agent::QuantBits>().is_ok())
+                {
+                    preset = Some(tok.to_string());
+                } else if model_id.is_none() {
+                    model_id = Some(tok.to_string());
+                } else if target_url.is_none() {
+                    target_url = Some(tok.to_string());
+                }
+            }
             ShellCommand::Improve {
                 model_id,
+                preset,
                 target_url,
             }
         }
+        "config" | "cfg" | "settings" => ShellCommand::Config(arg.map(ToString::to_string)),
         "goal" | "optimize" | "route" => match arg {
             None => ShellCommand::Goal(None),
             Some(raw) => match raw.parse::<OptimizationGoal>() {
@@ -394,7 +451,7 @@ pub fn parse_command(input: &str) -> Option<ShellCommand> {
             },
         },
         "system" | "sys" => ShellCommand::System(arg.map(ToString::to_string)),
-        "tune" | "config" | "gen" => ShellCommand::Tune(arg.map(ToString::to_string)),
+        "tune" | "gen" => ShellCommand::Tune(arg.map(ToString::to_string)),
         "history" | "hist" => ShellCommand::History,
         "clear" | "reset" | "new" => ShellCommand::Clear,
         "tools" => ShellCommand::Tools,

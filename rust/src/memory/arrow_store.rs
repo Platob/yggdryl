@@ -157,11 +157,19 @@ impl ArrowMemoryStore {
     /// Synchronously opens the default local `.cache/yggdryl/ai/context_memory.arrow` store
     /// using zero-copy OS `mmap` if already present (ideal for synchronous `Runtime::build`).
     pub fn open_default_sync(dram: Option<Arc<DramPool>>) -> Result<Self> {
+        Self::open_default_sync_with_config(ArrowMemoryConfig::default(), dram)
+    }
+
+    /// Synchronously opens the default local `.cache/yggdryl/ai/context_memory.arrow` store
+    /// with an explicit `ArrowMemoryConfig`.
+    pub fn open_default_sync_with_config(
+        config: ArrowMemoryConfig,
+        dram: Option<Arc<DramPool>>,
+    ) -> Result<Self> {
         let dir = yggdryl_ai_dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("context_memory.arrow");
         let storage_uri = URI::from(Lrl::from_path(&path));
-        let config = ArrowMemoryConfig::default();
 
         let mut loaded = Vec::new();
         let mut last_bytes = 0u64;

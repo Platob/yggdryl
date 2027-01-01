@@ -8,10 +8,10 @@ use clap::{Parser, Subcommand};
     name = "yggdryl",
     version,
     about = "Yggdryl — Modern live-adaptive local + cloud AI agent shell",
-    after_help = "Quick start:\n  yggdryl                     Launch the interactive guided shell (Tab autocompletes)\n  yggdryl doctor              Check hardware, local cache, AI memory, DRAM & cloud readiness\n  yggdryl ask \"hello\"         Run a single streamed prompt non-interactively\n  echo \"/status\" | yggdryl    Pipe prompts or slash commands cleanly"
+    after_help = "Quick start:\n  yggdryl                     Launch the interactive guided shell (Tab autocompletes)\n  yggdryl finetune --save     Build, shrink & activate pre-integrated yggdryl-local-q4 model\n  yggdryl doctor              Check hardware, local cache, AI memory, DRAM & cloud readiness\n  yggdryl config              Inspect or edit unified core Config (~/.cache/yggdryl/config.json)\n  yggdryl ask \"hello\"         Run a single streamed prompt non-interactively\n  echo \"/status\" | yggdryl    Pipe prompts or slash commands cleanly"
 )]
 pub struct Cli {
-    /// Model ID to use (e.g. `smollm2-135m-q4`, `qwen2.5-0.5b-q4`, `aws-claude-haiku`).
+    /// Model ID to use (e.g. `yggdryl-local-q4`, `smollm2-135m-q4`, `qwen2.5-0.5b-q4`, `aws-claude-haiku`).
     #[arg(short, long, global = true)]
     pub model: Option<String>,
 
@@ -50,6 +50,25 @@ pub enum Commands {
         temperature: f64,
     },
 
+    /// Build, rewrite, shrink & pre-integrate the Yggdryl project-optimized local GGUF model.
+    Finetune {
+        /// Base local model ID to refine & shrink (default: `smollm2-135m-q4`).
+        #[arg(default_value = "smollm2-135m-q4")]
+        base_model: String,
+        /// Refinement & shrink preset (`yggdryl_tuned`, `balanced`, `compact`, `ultra_shrink`, `high_fidelity`).
+        #[arg(short, long, default_value = "yggdryl_tuned")]
+        preset: String,
+        /// Save the newly built model as default in `~/.cache/yggdryl/config.json`.
+        #[arg(long)]
+        save: bool,
+    },
+
+    /// Inspect or modify unified core configuration (`~/.cache/yggdryl/config.json`).
+    Config {
+        /// Optional action tokens (e.g. `show`, `set refinement.preset compact`, `save`, `reset`).
+        args: Vec<String>,
+    },
+
     /// Run live 6-point health diagnostics across hardware, cache, memory & cloud.
     Doctor,
 
@@ -59,7 +78,7 @@ pub enum Commands {
     /// Inspect host hardware profile and compute tier.
     Hardware,
 
-    /// List registered local (`hf`) and remote (`aws`) models.
+    /// List registered local (`hf`), tuned & remote (`aws`) models.
     Models,
 
     /// Pre-download and locally cache a model artifact from `hf` or `aws`.
