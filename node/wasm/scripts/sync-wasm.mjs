@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, copyFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, copyFileSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmPkgRoot = path.resolve(__dirname, "..");
 const repoRoot = path.resolve(wasmPkgRoot, "..", "..");
 const rustManifest = path.join(repoRoot, "rust", "Cargo.toml");
+const docsGzipWasm = path.join(repoRoot, "docs", "assets", "yggdryl_wasm.wasm.gz");
 const targetReleaseWasm = path.join(
   repoRoot,
   "rust",
@@ -33,21 +35,32 @@ mkdirSync(stagedWasmDir, { recursive: true });
 
 if (forceBuild || (!existsSync(stagedWasmFile) && !existsSync(targetReleaseWasm) && !existsSync(targetDebugWasm))) {
   if (existsSync(rustManifest)) {
-    console.log("[yggdryl-wasm] Building optimized Rust WebAssembly artifact (wasm32-wasip1 --release)...");
-    execFileSync(
-      "cargo",
-      [
-        "build",
-        "--manifest-path",
-        rustManifest,
-        "-p",
-        "yggdryl-wasm",
-        "--target",
-        "wasm32-wasip1",
-        "--release",
-      ],
-      { stdio: "inherit" },
-    );
+    try {
+      console.log("[yggdryl-wasm] Building optimized Rust WebAssembly artifact (wasm32-wasip1 --release)...");
+      execFileSync(
+        "cargo",
+        [
+          "build",
+          "--manifest-path",
+          rustManifest,
+          "-p",
+          "yggdryl-wasm",
+          "--target",
+          "wasm32-wasip1",
+          "--release",
+        ],
+        { stdio: "inherit" },
+      );
+    } catch (err) {
+      if (!forceBuild && existsSync(docsGzipWasm)) {
+        console.log("[yggdryl-wasm] Cargo unavailable; unpacking precompiled docs/assets/yggdryl_wasm.wasm.gz...");
+        writeFileSync(stagedWasmFile, gunzipSync(readFileSync(docsGzipWasm)));
+      } else {
+        throw err;
+      }
+    }
+  } else if (existsSync(docsGzipWasm)) {
+    writeFileSync(stagedWasmFile, gunzipSync(readFileSync(docsGzipWasm)));
   }
 }
 

@@ -1182,8 +1182,19 @@ export async function buildGithubPagesDocs(
     assetFiles.push("assets/yggdryl_wasm.wasm");
   }
 
-  // 5. Emit `.nojekyll` + HTML pages + `404.html` + `sitemap.xml`
+  // 5. Emit `.nojekyll` + cross-platform install scripts + HTML pages + `404.html` + `sitemap.xml`
   writeFileSync(path.join(outDir, ".nojekyll"), "", "utf8");
+  const rootInstallSh = path.join(repoRoot, "install.sh");
+  if (existsSync(rootInstallSh)) {
+    const shContent = readFileSync(rootInstallSh, "utf8").replace(/\r\n/g, "\n");
+    writeFileSync(path.join(outDir, "install.sh"), shContent, "utf8");
+    assetFiles.push("install.sh");
+  }
+  const rootInstallPs1 = path.join(repoRoot, "install.ps1");
+  if (existsSync(rootInstallPs1)) {
+    copyFileSync(rootInstallPs1, path.join(outDir, "install.ps1"));
+    assetFiles.push("install.ps1");
+  }
 
   const htmlPages: string[] = [];
   const writeHtml = (fileName: string, html: string): void => {

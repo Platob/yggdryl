@@ -39,12 +39,15 @@ Every contribution to **Yggdryl** must follow these foundational rules:
 ```text
 /
 ├── .agents/rules/crate-organization.md
+├── .gitattributes                 # Enforces LF on *.sh for cross-platform curl | sh compatibility
 ├── .github/workflows/
 │   ├── pages.yml                  # Verifies /docs GitHub Pages build via Rust WASM + /node
 │   └── release.yml                # Cross-platform Rust WASM + Node CLI + yggdryl-daemon release pipeline
 ├── AGENTS.md                      # Mandatory workspace & architecture rules
 ├── IMPLEMENTATION_GUIDELINES.md
 ├── README.md
+├── install.ps1                    # Cross-platform Windows / PowerShell installer & uninstaller
+├── install.sh                     # Cross-platform POSIX macOS / Linux / WSL installer & uninstaller
 ├── docs/                          # GitHub Pages Documentation & Client-Side Browser WASM Portal (main:/docs)
 │   ├── README.md                  # Markdown documentation index
 │   ├── content/                   # 12 canonical Markdown guides (01-getting-started .. 12-api-openai-mcp)

@@ -106,11 +106,14 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist/bundle/bin dist/bundle/node/wasm dist/bundle/node/cli
+          mkdir -p dist/bundle/bin dist/bundle/node/wasm dist/bundle/node/site dist/bundle/node/cli
           BIN="rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
           cp "${BIN}" "dist/bundle/bin/${{ matrix.bin_name }}"
+          cp node/package.json node/package-lock.json dist/bundle/node/
           cp -r node/wasm/dist node/wasm/wasm node/wasm/package.json dist/bundle/node/wasm/
+          cp -r node/site/dist node/site/package.json dist/bundle/node/site/
           cp -r node/cli/dist node/cli/package.json dist/bundle/node/cli/
+          (cd dist/bundle/node && npm install --omit=dev --no-audit --no-fund)
           tar -C "dist/bundle" -czf "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" .
           rm -rf dist/bundle
 
@@ -118,11 +121,15 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist/bundle/bin, dist/bundle/node/wasm, dist/bundle/node/cli | Out-Null
-          $bin = "rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          Copy-Item $bin "dist/bundle/bin/${{ matrix.bin_name }}"
+          New-Item -ItemType Directory -Force dist/bundle/bin, dist/bundle/node/wasm, dist/bundle/node/site, dist/bundle/node/cli | Out-Null
+          $relDir = "rust/target/${{ matrix.target }}/release"
+          Copy-Item "$relDir/${{ matrix.bin_name }}" "dist/bundle/bin/${{ matrix.bin_name }}"
+          if (Test-Path "$relDir/duckdb.dll") { Copy-Item "$relDir/duckdb.dll" "dist/bundle/bin/duckdb.dll" }
+          Copy-Item node/package.json, node/package-lock.json "dist/bundle/node/"
           Copy-Item -Recurse node/wasm/dist, node/wasm/wasm, node/wasm/package.json "dist/bundle/node/wasm/"
+          Copy-Item -Recurse node/site/dist, node/site/package.json "dist/bundle/node/site/"
           Copy-Item -Recurse node/cli/dist, node/cli/package.json "dist/bundle/node/cli/"
+          Push-Location "dist/bundle/node"; npm install --omit=dev --no-audit --no-fund; Pop-Location
           Compress-Archive -Path "dist/bundle/*" -DestinationPath "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" -Force
           Remove-Item -Recurse -Force dist/bundle
 

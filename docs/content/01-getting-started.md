@@ -7,17 +7,39 @@
 
 ---
 
-## Prerequisites
+## One-Line Cross-Platform Install
 
-| Toolchain | Minimum Version | Purpose |
-| :--- | :--- | :--- |
-| **Rust (`cargo` / `rustup`)** | `1.85+` (stable) | Building `yggdryl` core, `yggdryl-wasm` (`wasm32-wasip1`), and `yggdryl-daemon` |
-| **Rust WASM Target** | `wasm32-wasip1` | `rustup target add wasm32-wasip1` for zero-copy WebAssembly compilation |
-| **Node.js & npm** | `Node.js >= 20.0.0` (`24 LTS` recommended) | Building & running `@yggdryl/wasm`, `@yggdryl/site`, `yggdryl` CLI, and GitHub Pages generator |
+### macOS, Linux & WSL
+
+```bash
+curl -fsSL https://platob.github.io/yggdryl/install.sh | sh
+```
+
+### Windows (PowerShell)
+
+```powershell
+irm https://platob.github.io/yggdryl/install.ps1 | iex
+```
+
+Installer flags:
+- `--wasm-only` / `-WasmOnly` — Fast zero-daemon Rust WebAssembly + Node CLI setup (skips native C++ DuckDB daemon compilation when building from source)
+- `--from-source` / `-FromSource` — Build directly from local checkout or `main`
+- `--dir <path>` / `-InstallDir <path>` — Custom installation prefix (default `~/.yggdryl`)
+- `--uninstall` / `-Uninstall` — Cleanly remove shims, runtime bundle, and `PATH` entry
 
 ---
 
-## Building from Source
+## Prerequisites (For Building From Source)
+
+| Toolchain | Minimum Version | Purpose |
+| :--- | :--- | :--- |
+| **Node.js & npm** | `Node.js >= 20.0.0` (`24 LTS` recommended) | Required for `@yggdryl/wasm`, `@yggdryl/site`, and `yggdryl` CLI |
+| **Rust (`cargo` / `rustup`)** | `1.85+` (stable, optional for prebuilt/WASM install) | Building `yggdryl` core, `yggdryl-wasm` (`wasm32-wasip1`), and `yggdryl-daemon` |
+| **Rust WASM Target** | `wasm32-wasip1` | `rustup target add wasm32-wasip1` for zero-copy WebAssembly compilation |
+
+---
+
+## Building Manually from Source
 
 ```bash
 # 1. Compile the optimized Rust WebAssembly module & native service daemon

@@ -1,5 +1,5 @@
 {
-  "generatedAtIso": "2027-01-02T05:43:29.594Z",
+  "generatedAtIso": "2027-01-02T05:51:51.979Z",
   "wasmAbiVersion": 1,
   "hardwareProfiles": {
     "apple_m4_max_64g": {
@@ -1289,7 +1289,7 @@
     },
     "branch_created": {
       "branch": "staging",
-      "snapshot_id": 1798868609532200700,
+      "snapshot_id": 1798869111922553000,
       "uri": "mem://docs_build/orders_v3"
     },
     "deletion_vector_commit": {
@@ -1297,15 +1297,15 @@
       "uri": "mem://docs_build/orders_v3"
     },
     "snapshots": {
-      "current_snapshot_id": 1798868609571454500,
+      "current_snapshot_id": 1798869111960741000,
       "snapshots": [
         {
           "added-rows": 3,
           "first-row-id": 1,
-          "manifest-list": "metadata/snap-1798868609532200600-01a2d4eca9fc.manifest-list.json",
+          "manifest-list": "metadata/snap-1798869111922553100-01a2d4f45472.manifest-list.json",
           "schema-id": 0,
           "sequence-number": 1,
-          "snapshot-id": 1798868609532200700,
+          "snapshot-id": 1798869111922553000,
           "summary": {
             "added-records": "3",
             "branch": "main",
@@ -1314,17 +1314,17 @@
             "total-files-size": "4042",
             "total-records": "3"
           },
-          "timestamp-ms": 1798868609532,
-          "timestamp-ns": 1798868609532200700
+          "timestamp-ms": 1798869111922,
+          "timestamp-ns": 1798869111922553000
         },
         {
           "added-rows": 0,
           "first-row-id": 4,
-          "manifest-list": "metadata/snap-1798868609571454400-01a2d4ecaa23.manifest-list.json",
-          "parent-snapshot-id": 1798868609532200700,
+          "manifest-list": "metadata/snap-1798869111960741200-01a2d4f45498.manifest-list.json",
+          "parent-snapshot-id": 1798869111922553000,
           "schema-id": 0,
           "sequence-number": 2,
-          "snapshot-id": 1798868609571454500,
+          "snapshot-id": 1798869111960741000,
           "summary": {
             "added-records": "0",
             "branch": "main",
@@ -1333,8 +1333,8 @@
             "total-files-size": "4042",
             "total-records": "3"
           },
-          "timestamp-ms": 1798868609571,
-          "timestamp-ns": 1798868609571454500
+          "timestamp-ms": 1798869111960,
+          "timestamp-ns": 1798869111960741000
         }
       ],
       "uri": "mem://docs_build/orders_v3"

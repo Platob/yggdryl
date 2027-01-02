@@ -30,6 +30,8 @@ const MIME_BY_EXT: Record<string, string> = {
   ".xml": "application/xml; charset=utf-8",
   ".md": "text/markdown; charset=utf-8",
   ".txt": "text/plain; charset=utf-8",
+  ".sh": "text/plain; charset=utf-8",
+  ".ps1": "text/plain; charset=utf-8",
   ".wasm": "application/wasm",
   ".gz": "application/gzip",
 };
