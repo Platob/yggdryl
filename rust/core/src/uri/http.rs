@@ -7,11 +7,10 @@ use std::fmt;
 use std::str::FromStr;
 
 use async_trait::async_trait;
-#[cfg(not(target_arch = "wasm32"))]
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
+use crate::http::{BaseHttpSession, HttpRequest, global_http_session};
 use crate::uri::{
     Authority, BaseURI, BaseURL, RawUri, RfcUrn, Scheme, URI, URL, URN,
     encode_canonical_segments, percent_decode,
@@ -93,6 +92,35 @@ impl HttpUri {
             uri.path = encode_canonical_segments(&decoded, false);
         }
 
+        Ok(Self { scheme, inner: uri })
+    }
+
+    /// Constructs an `HttpUri` from a `RawUri` whose `path` is already canonically percent-encoded
+    /// (preserving encoded slashes `%2F` and colons `%3A` inside REST path parameters such as AWS S3 Tables ARNs).
+    pub fn from_preencoded_raw(mut uri: RawUri) -> Result<Self> {
+        let scheme = Scheme::parse(&uri.scheme)?;
+        ensure_http_family(&scheme)?;
+        uri.scheme = scheme.as_str().to_string();
+
+        let has_host = uri
+            .authority
+            .as_ref()
+            .map(|a| !a.host.trim().is_empty())
+            .unwrap_or(false);
+        if !has_host {
+            return Err(Error::Config(format!("HTTP URI '{uri}' is missing a host")));
+        }
+        if let Some(auth) = uri.authority.as_mut() {
+            auth.host = auth.host.trim().to_ascii_lowercase();
+            if auth.port.is_some() && auth.port == scheme.default_port() {
+                auth.port = None;
+            }
+        }
+        if uri.path.is_empty() {
+            uri.path = "/".to_string();
+        } else if !uri.path.starts_with('/') {
+            uri.path = format!("/{}", uri.path);
+        }
         Ok(Self { scheme, inner: uri })
     }
 
@@ -260,88 +288,43 @@ impl HttpUri {
         }
     }
 
-    /// Performs an HTTP GET with custom request headers and returns the response bytes.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Performs an HTTP GET with custom request headers via `global_http_session()` and returns response bytes.
     pub async fn get_with_headers(&self, extra_headers: &[(&str, &str)]) -> Result<Vec<u8>> {
         let http_url = self.to_http_url()?;
-        let headers = build_header_map(extra_headers)?;
-        let resp = reqwest::Client::new()
-            .get(&http_url)
-            .headers(headers)
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "HTTP {} reading {http_url}",
-                resp.status()
-            )));
+        let preserve_raw_compressed = matches!(
+            self.extension().as_deref().map(str::to_ascii_lowercase).as_deref(),
+            Some("gz" | "gzip" | "zst" | "zstd" | "lz4" | "deflate")
+        );
+        let mut req = HttpRequest::get(http_url.as_str())?;
+        if preserve_raw_compressed {
+            req = req.with_auto_decompress(false);
         }
-        Ok(resp.bytes().await?.to_vec())
+        for (k, v) in extra_headers {
+            req = req.with_header(*k, *v);
+        }
+        let resp = global_http_session().send(req).await?.ensure_success()?;
+        Ok(resp.body.to_vec())
     }
 
-    /// Performs an HTTP GET with custom request headers and returns the response bytes.
-    #[cfg(target_arch = "wasm32")]
-    pub async fn get_with_headers(&self, _extra_headers: &[(&str, &str)]) -> Result<Vec<u8>> {
-        let _ = self.to_http_url()?;
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
-    }
-
-    /// Performs an HTTP POST with optional `Content-Type` header and returns response bytes.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Performs an HTTP POST with optional `Content-Type` header via `global_http_session()` and returns response bytes.
     pub async fn post_bytes(&self, body: &[u8], content_type: Option<&str>) -> Result<Vec<u8>> {
         let http_url = self.to_http_url()?;
-        let mut req = reqwest::Client::new().post(&http_url).body(body.to_vec());
+        let mut req = HttpRequest::post(http_url.as_str())?.with_bytes(body.to_vec());
         if let Some(ct) = content_type {
-            req = req.header(CONTENT_TYPE, ct);
+            req = req.with_header("content-type", ct);
         }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "HTTP {} posting to {http_url}",
-                resp.status()
-            )));
-        }
-        Ok(resp.bytes().await?.to_vec())
+        let resp = global_http_session().send(req).await?.ensure_success()?;
+        Ok(resp.body.to_vec())
     }
 
-    /// Performs an HTTP POST with optional `Content-Type` header and returns response bytes.
-    #[cfg(target_arch = "wasm32")]
-    pub async fn post_bytes(&self, _body: &[u8], _content_type: Option<&str>) -> Result<Vec<u8>> {
-        let _ = self.to_http_url()?;
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
-    }
-
-    /// Performs an HTTP HEAD request and returns response headers as a sorted map.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Performs an HTTP HEAD request via `global_http_session()` and returns response headers as a sorted map.
     pub async fn head_headers(&self) -> Result<BTreeMap<String, String>> {
         let http_url = self.to_http_url()?;
-        let resp = reqwest::Client::new().head(&http_url).send().await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "HTTP {} inspecting {http_url}",
-                resp.status()
-            )));
-        }
-        let mut out = BTreeMap::new();
-        for (k, v) in resp.headers() {
-            if let Ok(val) = v.to_str() {
-                out.insert(k.as_str().to_string(), val.to_string());
-            }
-        }
-        Ok(out)
-    }
-
-    /// Performs an HTTP HEAD request and returns response headers as a sorted map.
-    #[cfg(target_arch = "wasm32")]
-    pub async fn head_headers(&self) -> Result<BTreeMap<String, String>> {
-        let _ = self.to_http_url()?;
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
+        let resp = global_http_session()
+            .head(http_url.as_str())
+            .await?
+            .ensure_success()?;
+        Ok(resp.headers.to_lowercase_map())
     }
 
     /// Converts this `HttpUri` into an RFC 8141 `RfcUrn` (`urn:yggdryl:<scheme>:<host><path>`).
@@ -373,19 +356,6 @@ fn ensure_http_family(scheme: &Scheme) -> Result<()> {
             scheme.as_str()
         )))
     }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_header_map(pairs: &[(&str, &str)]) -> Result<HeaderMap> {
-    let mut map = HeaderMap::new();
-    for (k, v) in pairs {
-        let name = HeaderName::from_bytes(k.as_bytes())
-            .map_err(|e| Error::Config(format!("invalid HTTP header name '{k}': {e}")))?;
-        let val = HeaderValue::from_str(v)
-            .map_err(|e| Error::Config(format!("invalid HTTP header value for '{k}': {e}")))?;
-        map.insert(name, val);
-    }
-    Ok(map)
 }
 
 #[async_trait]
@@ -474,120 +444,83 @@ impl BaseURI for HttpUri {
         Ok(URN::Rfc(self.to_rfc_urn()?))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     async fn create(&self) -> Result<bool> {
         let Ok(http_url) = self.to_http_url() else {
             return Ok(false);
         };
-        if self.exists().await.unwrap_or(false) {
-            return Ok(false);
+        match self.exists().await {
+            Ok(true) => return Ok(false),
+            Err(e @ Error::Unsupported(_)) => return Err(e),
+            _ => {}
         }
-        match reqwest::Client::new()
-            .put(&http_url)
-            .body(Vec::new())
-            .send()
+        match global_http_session()
+            .put_bytes(http_url.as_str(), Vec::<u8>::new(), None)
             .await
         {
-            Ok(resp) => Ok(resp.status().is_success()),
+            Ok(resp) => Ok(resp.is_success()),
+            Err(e @ Error::Unsupported(_)) => Err(e),
             Err(_) => Ok(false),
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn create(&self) -> Result<bool> {
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
     }
 
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         self.get_with_headers(&[]).await
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     async fn read_stream(
         &self,
         config: &crate::uri::StreamBatchConfig,
     ) -> Result<crate::uri::ByteStream> {
         let http_url = self.to_http_url()?;
-        let resp = reqwest::Client::new().get(&http_url).send().await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "HTTP {} streaming {http_url}",
-                resp.status()
-            )));
+        let preserve_raw_compressed = matches!(
+            self.extension().as_deref().map(str::to_ascii_lowercase).as_deref(),
+            Some("gz" | "gzip" | "zst" | "zstd" | "lz4" | "deflate")
+        );
+        let mut req = HttpRequest::get(http_url.as_str())?;
+        if preserve_raw_compressed {
+            req = req.with_auto_decompress(false);
         }
-        Ok(crate::uri::rebatch_stream(resp.bytes_stream(), config))
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn read_stream(
-        &self,
-        _config: &crate::uri::StreamBatchConfig,
-    ) -> Result<crate::uri::ByteStream> {
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
+        let stream_resp = global_http_session()
+            .send_stream(req)
+            .await?
+            .ensure_success()
+            .await?;
+        Ok(crate::uri::rebatch_stream(
+            stream_resp.into_byte_stream(),
+            config,
         ))
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let http_url = self.to_http_url()?;
-        let resp = reqwest::Client::new()
-            .put(&http_url)
-            .body(data.to_vec())
-            .send()
-            .await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "HTTP {} writing {http_url}",
-                resp.status()
-            )));
-        }
+        let media = crate::media::MediaType::from_uri(self);
+        global_http_session()
+            .put_bytes(http_url.as_str(), data.to_vec(), Some(&media))
+            .await?
+            .ensure_success()?;
         Ok(())
     }
 
-    #[cfg(target_arch = "wasm32")]
-    async fn write_bytes(&self, _data: &[u8]) -> Result<()> {
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     async fn exists(&self) -> Result<bool> {
         let Ok(http_url) = self.to_http_url() else {
             return Ok(false);
         };
-        match reqwest::Client::new().head(&http_url).send().await {
-            Ok(resp) => Ok(resp.status().is_success()),
+        match global_http_session().head(http_url.as_str()).await {
+            Ok(resp) => Ok(resp.is_success()),
+            Err(e @ Error::Unsupported(_)) => Err(e),
             Err(_) => Ok(false),
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
-    async fn exists(&self) -> Result<bool> {
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
     async fn delete(&self) -> Result<bool> {
         let Ok(http_url) = self.to_http_url() else {
             return Ok(false);
         };
-        match reqwest::Client::new().delete(&http_url).send().await {
-            Ok(resp) => Ok(resp.status().is_success()),
+        match global_http_session().delete(http_url.as_str()).await {
+            Ok(resp) => Ok(resp.is_success()),
+            Err(e @ Error::Unsupported(_)) => Err(e),
             Err(_) => Ok(false),
         }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    async fn delete(&self) -> Result<bool> {
-        Err(Error::Unsupported(
-            "HTTP transport requires native runtime or Node fetch bridge".to_string(),
-        ))
     }
 }
 

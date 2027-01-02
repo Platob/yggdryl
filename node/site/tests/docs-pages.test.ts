@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -58,7 +59,7 @@ flowchart LR
     expect(res.html).toContain("--by a|b");
   });
 
-  it("builds complete GitHub Pages portal with live @yggdryl/wasm snapshots, relative links, and preview HTTP routes", async () => {
+  it("builds complete GitHub Pages portal with live @yggdryl/wasm snapshots, syntax-verified JS modules, relative links, and preview HTTP routes", async () => {
     const built = await buildGithubPagesDocs({
       outDir: tmpOutDir,
       stageWasm: false,
@@ -99,6 +100,16 @@ flowchart LR
     expect(existsSync(path.join(tmpOutDir, "sitemap.xml"))).toBe(true);
     expect(existsSync(path.join(tmpOutDir, "assets", "wasm-browser.js"))).toBe(true);
     expect(existsSync(path.join(tmpOutDir, "assets", "live-catalog.json"))).toBe(true);
+
+    // Syntax-verify every emitted JS bundle in `assets/*.js` via `node --check`
+    const emittedJsFiles = readdirSync(path.join(tmpOutDir, "assets")).filter((f) =>
+      f.endsWith(".js"),
+    );
+    expect(emittedJsFiles.length).toBeGreaterThanOrEqual(4);
+    for (const jsFile of emittedJsFiles) {
+      const fullJsPath = path.join(tmpOutDir, "assets", jsFile);
+      execFileSync(process.execPath, ["--check", fullJsPath], { stdio: "pipe" });
+    }
 
     // Verify every HTML page exists and all local `./*.html` and `./assets/*` links resolve cleanly
     const expectedPages = [
@@ -149,6 +160,10 @@ flowchart LR
       expect(homeHtml).toContain("Yggdryl Picks");
       expect(homeHtml).toContain("Popular on Hugging Face");
       expect(homeHtml).toContain("16-inch MacBook Pro");
+      expect(homeHtml).toContain('class="pick-card"');
+      expect(homeHtml).toContain('class="hf-row-card"');
+      expect(homeHtml).toContain('id="quick-install-code"');
+      expect(homeHtml).toContain("window.__YGGDRYL_INITIAL_CATALOG__");
 
       const docsHomeResp = await fetch(`${srv.url}/docs-home.html`);
       expect(docsHomeResp.status).toBe(200);

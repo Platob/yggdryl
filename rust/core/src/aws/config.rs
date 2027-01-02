@@ -238,12 +238,16 @@ impl AwsConfig {
         let has_container_creds = env_non_empty("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI").is_some()
             || env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some();
         let has_web_identity = role_arn.is_some() && web_identity_token_file.is_some();
-        let has_explicit_profile = profile.is_some() || credentials_file.is_some();
+        let default_creds_on_disk = crate::error::platform_home_dir()
+            .map(|h| h.join(".aws").join("credentials").exists())
+            .unwrap_or(false);
+        let has_shared_profile =
+            profile.is_some() || credentials_file.is_some() || default_creds_on_disk;
 
         let enabled = (access_key_id.is_some() && secret_access_key.is_some())
             || has_container_creds
             || has_web_identity
-            || has_explicit_profile
+            || has_shared_profile
             || endpoint_override.is_some()
             || allow_imds;
 

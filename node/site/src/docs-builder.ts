@@ -11,6 +11,7 @@ import {
 import {
   APP_WORKBENCH_CSS,
   APP_WORKBENCH_JS,
+  prerenderAppModelsHtml,
   renderYggdrylAppIndexHtml,
 } from "./app-workbench.js";
 import { SITE_FAVICON_SVG } from "./assets.js";
@@ -312,20 +313,29 @@ async function collectLiveWasmCatalog(): Promise<LiveWasmBuildCatalog> {
     const rec = wasm.rpc<{ recommendations?: Array<Record<string, unknown>> }>("models.recommend", {
       limit: 4,
     });
+    const listAll = wasm.rpc<{ models?: Array<Record<string, unknown>> }>("models.list", {
+      all: true,
+      sort: "intelligence",
+    });
     const qwen30b = wasm.rpc<Record<string, unknown>>("models.show", {
       model: "qwen3-30b-a3b-q4",
     });
 
     const topRec = rec.recommendations?.[0];
     const topId = String(
-      (topRec?.["model"] as Record<string, unknown> | undefined)?.["id"] ??
+      (topRec?.["spec"] as Record<string, unknown> | undefined)?.["id"] ??
+        (topRec?.["model"] as Record<string, unknown> | undefined)?.["id"] ??
         topRec?.["model_id"] ??
         topRec?.["id"] ??
         "smollm2-135m-q4",
     );
     const plan = (qwen30b["plan"] as Record<string, unknown> | undefined) ?? qwen30b;
     const residency = String(
-      plan["residency_mode"] ?? plan["residency"] ?? plan["placement_mode"] ?? "Tiered",
+      (plan["mode"] as Record<string, unknown> | undefined)?.["kind"] ??
+        plan["residency_mode"] ??
+        plan["residency"] ??
+        plan["placement_mode"] ??
+        "Tiered",
     );
     const tokPerSecRaw = Number(
       plan["estimated_decode_tok_per_sec"] ??
@@ -340,6 +350,7 @@ async function collectLiveWasmCatalog(): Promise<LiveWasmBuildCatalog> {
     hardwareProfiles[presetKey] = {
       label: preset.label,
       recommendations: rec.recommendations ?? [],
+      allModels: listAll.models ?? [],
       qwen3_30b_a3b_q4_plan: plan,
     };
 
@@ -1203,12 +1214,27 @@ export async function buildGithubPagesDocs(
   };
 
   // Primary Landing index.html -> Sleek Desktop-Grade Yggdryl App Shell (Models, Connections, Chat, Data & SQL, Engine)
+  const defaultProfile =
+    catalog.hardwareProfiles["apple_m4_max_64g"] ??
+    catalog.hardwareProfiles["rtx4090_workstation"] ??
+    {};
+  const defaultPresetCap =
+    HARDWARE_SIMULATION_PRESETS.apple_m4_max_64g?.config.total_memory_bytes ?? 64 * 1024 ** 3;
+  const ssrModels = prerenderAppModelsHtml(
+    (defaultProfile["recommendations"] as Array<Record<string, unknown>> | undefined) ?? [],
+    (defaultProfile["allModels"] as Array<Record<string, unknown>> | undefined) ?? [],
+    defaultPresetCap,
+  );
+
   writeHtml(
     "index.html",
     renderYggdrylAppIndexHtml({
       version,
       repoUrl,
       cliCommandCount: cliCommands.length,
+      initialCatalogJson: JSON.stringify(catalog),
+      prerenderedPicksHtml: ssrModels.picksHtml,
+      prerenderedRowsHtml: ssrModels.rowsHtml,
     }),
   );
 

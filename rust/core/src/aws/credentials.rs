@@ -413,6 +413,34 @@ pub fn load_aws_profile_settings(
     Some(out)
 }
 
+/// Discovers a fallback credentialed profile name inside `~/.aws/credentials` when `[default]` is absent,
+/// preferring `yggdryl*` profiles first, then the first profile defining `aws_access_key_id` + `aws_secret_access_key`.
+fn discover_fallback_credential_profile(credentials_file: Option<&Path>) -> Option<String> {
+    let raw = std::fs::read_to_string(credentials_file?).ok()?;
+    let sections = parse_aws_ini_profiles(&raw);
+    let mut candidates: Vec<String> = sections
+        .into_iter()
+        .filter_map(|(name, kvs)| {
+            let has_ak = kvs
+                .get("aws_access_key_id")
+                .is_some_and(|v| !v.trim().is_empty());
+            let has_sk = kvs
+                .get("aws_secret_access_key")
+                .is_some_and(|v| !v.trim().is_empty());
+            (has_ak && has_sk).then_some(name)
+        })
+        .collect();
+    candidates.sort_by_key(|name| {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("yggdryl") {
+            (0u8, lower)
+        } else {
+            (1u8, lower)
+        }
+    });
+    candidates.into_iter().next()
+}
+
 /// 3. Shared AWS profile provider (`~/.aws/credentials` & `~/.aws/config`).
 pub struct SharedProfileCredentialProvider;
 
@@ -423,12 +451,51 @@ impl BaseAwsCredentialProvider for SharedProfileCredentialProvider {
     }
 
     fn resolve_sync(&self, config: &AwsConfig) -> Result<Option<AwsCredentials>> {
-        let prof = config.effective_profile();
+        let env_prof = std::env::var("AWS_PROFILE")
+            .ok()
+            .or_else(|| std::env::var("AWS_DEFAULT_PROFILE").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let explicit_prof = config
+            .profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(env_prof);
+
         let cred_file = config.resolved_credentials_file();
         let cfg_file = config.resolved_config_file();
-        let Some(settings) =
-            load_aws_profile_settings(prof, cred_file.as_deref(), cfg_file.as_deref())
-        else {
+
+        let requested = explicit_prof.as_deref().unwrap_or("default");
+        let mut resolved_name = requested.to_string();
+        let mut settings_opt =
+            load_aws_profile_settings(requested, cred_file.as_deref(), cfg_file.as_deref());
+
+        let has_keys = settings_opt
+            .as_ref()
+            .is_some_and(|s| s.access_key_id.is_some() && s.secret_access_key.is_some());
+
+        // When no explicit profile was requested and `[default]` has no keys, auto-discover
+        // a named credentialed profile in `~/.aws/credentials` (e.g. `[yggdryl-key]`)!
+        if !has_keys && explicit_prof.is_none() {
+            if let Some(fallback_prof) = discover_fallback_credential_profile(cred_file.as_deref())
+            {
+                if let Some(fb_settings) = load_aws_profile_settings(
+                    &fallback_prof,
+                    cred_file.as_deref(),
+                    cfg_file.as_deref(),
+                ) {
+                    if fb_settings.access_key_id.is_some() && fb_settings.secret_access_key.is_some()
+                    {
+                        resolved_name = fallback_prof;
+                        settings_opt = Some(fb_settings);
+                    }
+                }
+            }
+        }
+
+        let Some(settings) = settings_opt else {
             return Ok(None);
         };
         let (Some(ak), Some(sk)) = (settings.access_key_id, settings.secret_access_key) else {
@@ -441,7 +508,7 @@ impl BaseAwsCredentialProvider for SharedProfileCredentialProvider {
             settings.session_token,
             settings.expiration_ns,
             region,
-            AwsCredentialSource::SharedProfile(prof.to_string()),
+            AwsCredentialSource::SharedProfile(resolved_name),
             config,
         )))
     }

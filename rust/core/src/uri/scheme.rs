@@ -39,6 +39,8 @@ pub enum Scheme {
     Wss,
     /// AWS S3 locator (`s3`, `s3a`, `s3n`).
     S3,
+    /// Amazon S3 Tables managed Iceberg locator (`s3tables`, `s3table`).
+    S3Tables,
     /// Amazon Resource Name (`arn`).
     Arn,
     /// HuggingFace Hub locator (`hf`, `huggingface`).
@@ -69,6 +71,7 @@ impl Scheme {
             "ws" => Self::Ws,
             "wss" => Self::Wss,
             "s3" | "s3a" | "s3n" => Self::S3,
+            "s3tables" | "s3table" => Self::S3Tables,
             "arn" => Self::Arn,
             "hf" | "huggingface" => Self::Hf,
             "iceberg" | "ice" | "iceberg3" => Self::Iceberg,
@@ -108,6 +111,7 @@ impl Scheme {
             Self::Ws => "ws",
             Self::Wss => "wss",
             Self::S3 => "s3",
+            Self::S3Tables => "s3tables",
             Self::Arn => "arn",
             Self::Hf => "hf",
             Self::Iceberg => "iceberg",
@@ -128,6 +132,7 @@ impl Scheme {
             Self::Ws => &["ws"],
             Self::Wss => &["wss"],
             Self::S3 => &["s3", "s3a", "s3n"],
+            Self::S3Tables => &["s3tables", "s3table"],
             Self::Arn => &["arn"],
             Self::Hf => &["hf", "huggingface"],
             Self::Iceberg => &["iceberg", "ice", "iceberg3"],
@@ -179,9 +184,9 @@ impl Scheme {
         matches!(self, Self::Ws | Self::Wss)
     }
 
-    /// Returns `true` if this scheme is an AWS scheme (`s3`, `s3a`, `s3n`, `arn`).
+    /// Returns `true` if this scheme is an AWS scheme (`s3`, `s3a`, `s3n`, `s3tables`, `arn`).
     pub fn is_aws(&self) -> bool {
-        matches!(self, Self::S3 | Self::Arn)
+        matches!(self, Self::S3 | Self::S3Tables | Self::Arn)
     }
 
     /// Returns `true` if this scheme is a HuggingFace Hub scheme (`hf`, `huggingface`).
@@ -210,6 +215,7 @@ impl Scheme {
                 | Self::Ws
                 | Self::Wss
                 | Self::S3
+                | Self::S3Tables
                 | Self::Hf
                 | Self::Iceberg
         )
@@ -246,7 +252,7 @@ impl Scheme {
         match scheme {
             Self::Local => Ok(URL::Lrl(Lrl::parse(trimmed)?)),
             Self::Memory => Ok(URL::Mrl(Mrl::parse(trimmed)?)),
-            Self::S3 => Ok(URL::Arl(Arl::parse(trimmed)?)),
+            Self::S3 | Self::S3Tables => Ok(URL::Arl(Arl::parse(trimmed)?)),
             Self::Iceberg => Ok(URL::Iceberg(IcebergUri::parse(trimmed)?)),
             Self::Http | Self::Https => {
                 if is_aws_http_endpoint(trimmed) {

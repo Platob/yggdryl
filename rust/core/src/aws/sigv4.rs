@@ -80,9 +80,10 @@ impl AwsSigV4 {
             .map(|(k, v)| format!("{k}:{}\n", v.trim()))
             .collect();
         let signed_headers: String = headers.keys().cloned().collect::<Vec<_>>().join(";");
+        let normalized_uri = canonicalize_sigv4_uri_path(service, canonical_uri);
 
         let canonical_request = format!(
-            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+            "{method}\n{normalized_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
         );
         let canonical_request_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
 
@@ -131,6 +132,60 @@ impl AwsSigV4 {
             extra_headers,
         )
     }
+}
+
+/// Normalizes `wire_path` into the AWS SigV4 `CanonicalURI`:
+/// - `service == "s3"`: Single RFC-3986 encoding (preserving existing `%HH` escapes with uppercase hex).
+/// - All other AWS services (`s3tables`, `bedrock`, `sagemaker`, `sts`, `glue`, ...): AWS SigV4
+///   standard double-URI-encoding of each `/` segment on the HTTP wire path (`%3A` -> `%253A`, `%2F` -> `%252F`, `:` -> `%3A`).
+pub fn canonicalize_sigv4_uri_path(service: &str, wire_path: &str) -> String {
+    if wire_path.is_empty() {
+        return "/".to_string();
+    }
+    let ensured = if wire_path.starts_with('/') {
+        std::borrow::Cow::Borrowed(wire_path)
+    } else {
+        std::borrow::Cow::Owned(format!("/{wire_path}"))
+    };
+    if service.eq_ignore_ascii_case("s3") {
+        ensured
+            .split('/')
+            .map(single_encode_sigv4_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    } else {
+        ensured
+            .split('/')
+            .map(crate::uri::percent_encode_segment)
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+fn single_encode_sigv4_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+            i += 1;
+        } else if b == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
+        {
+            out.push('%');
+            out.push((bytes[i + 1] as char).to_ascii_uppercase());
+            out.push((bytes[i + 2] as char).to_ascii_uppercase());
+            i += 3;
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+            i += 1;
+        }
+    }
+    out
 }
 
 fn hmac_sha256(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {

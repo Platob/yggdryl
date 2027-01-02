@@ -1,6 +1,6 @@
-# Unified URI / URL / URN, AWS SigV4 & Hugging Face Cloud
+# Unified URI / URL / URN, Auto-Adaptive HTTP, AWS S3 / S3 Tables & Hugging Face Cloud
 
-Every file path, in-memory buffer, cloud object, AWS resource ARN, model repository, Iceberg table, and UUIDv7 agent in Yggdryl routes through a single centralized locator and credential layer: **`uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN}`** and **`aws::{AwsConfig, AwsContext, AwsCredentialManager, Ari, Arn, Arl}`**.
+Every file path, in-memory buffer, HTTP/SSE stream, cloud object, AWS resource ARN, managed S3 Table, model repository, Iceberg table, and UUIDv7 agent in Yggdryl routes through a single cohesive stack: **`uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN}`**, **`http::{BaseHttpSession, HttpSession}`**, and **`aws::{AwsConfig, AwsContext, AwsCredentialManager, Ari, Arn, Arl, S3TablesClient}`**.
 
 ---
 
@@ -8,10 +8,10 @@ Every file path, in-memory buffer, cloud object, AWS resource ARN, model reposit
 
 | Type | Trait | Supported Schemes & Examples |
 | :--- | :--- | :--- |
-| **`URI`** | `BaseURI` | Universal super-enum wrapping `LocalPath`, `Mem`, `S3`, `Http`/`Https`, `Hf`, `Iceberg`, `Dram`, `Agent`, `URL`, and `URN` |
-| **`URL`** | `BaseURL` | Network & storage locators (`https://...`, `s3://bucket/prefix/part-0.parquet`, `hf://Qwen/Qwen3-8B-GGUF/model.gguf`) |
-| **`URN`** | `BaseURN` | Namespace-specific identifiers (`urn:uuid:...`, `arn:aws:s3:::yggdryl-lakehouse/tables/events/v3`) |
-| **`Arn` / `Ari` / `Arl`** | `BaseURN` / `BaseURI` | Structured AWS Resource Names (`arn:partition:service:region:account:resource`), Identifiers, and Locators with bidirectional `s3://` <-> `arn:aws:s3:::` resolution |
+| **`URI`** | `BaseURI` | Universal super-enum wrapping `Lrl`, `Mrl`, `Arl` (`s3://`, `s3tables://`), `HttpUri` (`http://`, `https://`, `hf://`), `IcebergUri`, `URL`, and `URN` |
+| **`URL`** | `BaseURL` | Network & storage locators (`https://...`, `s3://bucket/prefix/part-0.parquet`, `s3tables://lake-tb/analytics/orders`, `hf://Qwen/Qwen3-8B-GGUF/model.gguf`) |
+| **`URN`** | `BaseURN` | Namespace-specific identifiers (`urn:uuid:...`, `arn:aws:s3:::yggdryl-lakehouse/events.parquet`, `arn:aws:s3tables:eu-west-1:123456789012:bucket/lake-tb`) |
+| **`Arn` / `Ari` / `Arl`** | `BaseURN` / `BaseURI` | Structured AWS Resource Names, Identifiers, and Locators across `s3`, `s3tables`, `bedrock`, `sagemaker`, and `sts` |
 
 ### `MediaType<MimeType, MimeType>` & Chained Compression Detection
 
@@ -32,23 +32,38 @@ All `BaseURI` operations return lazy asynchronous streams rather than materializ
 
 ```bash
 yggdryl uri inspect "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst"
-yggdryl uri ls ./data --recursive
+yggdryl data ls s3://yggdryl-lakehouse/events/ --recursive
 ```
 
 ---
 
-## 3. Centralized Nanosecond-TTL `AwsContext` & Pure-Rust SigV4
+## 3. Auto-Adaptive HTTP Session Engine (`yggdryl::http`)
 
-Yggdryl shares a single **`global_aws_context()`** (`AwsContext` + `AwsCredentialManager`) across S3 object storage, AWS Bedrock LLM inference, Amazon SageMaker endpoints, AWS Glue Data Catalog, and Iceberg REST catalogs:
-- **Credential Chain**: Explicit overrides -> Environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) -> Shared profiles (`~/.aws/credentials` & `~/.aws/config`) -> IAM Role / ECS / IMDSv2 token refresh.
-- **64-bit Nanosecond TTL Cache**: Credentials cache with `expires_at_ns` (`monotonic_now_ns()`) and proactively refresh prior to expiry without redundant disk or metadata reads.
-- **Pure-Rust AWS SigV4**: Signs S3 streaming reads/multipart uploads, Bedrock runtime requests, and Glue/Iceberg REST calls on both native and WebAssembly builds.
+`rust/core/src/http/` provides Yggdryl's domain-owned **`BaseHttpSession`** trait and unified **`HttpSession`** enum (`NativeHttpSession`, `MockHttpSession`, `Custom`):
+- **RFC 9110 Case-Insensitive Multi-Value `HttpHeaders`**: Native `MediaType` `Content-Type` inference, `CompressionCodec` `Content-Encoding` negotiation (automatically omitted on `Range` requests to preserve exact byte offsets), `Content-Range`, `RateLimitInfo`, 64-bit nanosecond `Retry-After` (delta-seconds & HTTP-dates), and secret-redacting `Debug`.
+- **Per-Origin `HostHealthTracker`**: Tracks EWMA TTFB (`ewma_ttfb_ns`), EWMA throughput, adaptive timeouts, **AIMD concurrency limits** (scaling down on `429`/`503` backpressure and recovering on `2xx`), and a 3-state circuit breaker (`Closed`, `Open`, `HalfOpen`).
+- **Best-Effort Retries & Cross-Origin Redirect Security**: Retries transient statuses (`408`, `425`, `429`, `500`, `502`, `503`, `504`) plus cloud `200 OK` XML transient payloads (`SlowDown`, `InternalError`), manages RFC 6265 `CookieJar` sessions, and automatically strips `Authorization` / `Cookie` / `X-Amz-Security-Token` headers when following cross-origin redirects (such as Hugging Face Hub -> CDN/S3 presigned URLs).
+- **Real-Time Streaming**: First-class `ByteStream`, WHATWG `SseEvent` (`text/event-stream`), and `NdjsonStream` (`application/x-ndjson`) parsers with streaming Gzip decompression.
+
+---
+
+## 4. Optimized AWS S3 & Amazon S3 Tables (`s3` + `s3tables`)
+
+Yggdryl shares a single **`global_aws_context()`** (`AwsContext` + `AwsCredentialManager` with 64-bit nanosecond TTL caching) across general-purpose S3 buckets, **Amazon S3 Tables (`s3tables`)**, Bedrock, SageMaker, and STS:
+- **High-Throughput S3 Read/Writes (`aws::s3`)**:
+  - Automatic upgrade to **Concurrent S3 Multipart Upload** (`CreateMultipartUpload` -> parallel `UploadPart` workers -> `CompleteMultipartUpload`, with automatic `AbortMultipartUpload` cleanup on failure).
+  - Concurrent multi-connection **`Range` GET** downloads protected by `If-Match: <ETag>`.
+  - Automatic **`x-amz-bucket-region`** discovery & SigV4 region re-signing cache, region-aware `CreateBucket` `LocationConstraint`, and batch `POST /?delete` (`DeleteObjects` with `x-amz-checksum-sha256`).
+- **Amazon S3 Tables (`aws::s3tables::S3TablesClient`)**:
+  - Full SigV4 `"s3tables"` support for Table Buckets, Namespaces, managed `ICEBERG` tables, atomic CAS `metadata-location` updates, and the `/iceberg` REST catalog endpoint.
 
 ```bash
-# Inspect active AWS region, credential source, and SigV4 readiness
+# Inspect active AWS region, credential source, and supported scopes (s3, s3tables, bedrock, sagemaker, sts)
 yggdryl aws status
 
-# Search & inspect Hugging Face Hub GGUF / Safetensors repositories
-yggdryl hf search "Qwen3 GGUF" --limit 5
-yggdryl hf files Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
+# Run full live AWS S3 + S3 Tables validation (Single-PUT, Range GET, Concurrent Multipart Upload, Parquet MergeBy, S3 Tables)
+yggdryl aws validate --bucket my-yggdryl-bucket --table-bucket my-yggdryl-tables
+
+# List Amazon S3 Table Buckets
+yggdryl aws s3tables --action list-buckets
 ```

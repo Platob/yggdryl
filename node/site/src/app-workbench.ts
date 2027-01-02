@@ -294,6 +294,70 @@ a:hover { text-decoration: underline; }
   background: currentColor;
 }
 
+/* Quick Install & Portal Action Bar */
+.quick-install-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 15px;
+  margin-bottom: 20px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(16, 34, 56, 0.72), rgba(14, 21, 34, 0.92));
+  border: 1px solid var(--app-border-hi);
+}
+.quick-install-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.install-os-toggle {
+  display: inline-flex;
+  background: #080d16;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.install-os-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.install-os-btn:hover { color: var(--app-text); }
+.install-os-btn.active {
+  background: var(--app-pill-active);
+  color: var(--app-cyan-bright);
+}
+.quick-install-code {
+  font-family: var(--app-mono);
+  font-size: 12.5px;
+  color: #bae6fd;
+  background: #070b13;
+  border: 1px solid var(--app-border);
+  border-radius: 7px;
+  padding: 5px 10px;
+  overflow-x: auto;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.quick-install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Search & Supported Families Bar */
 .search-bar-row {
   display: grid;
@@ -830,13 +894,13 @@ a:hover { text-decoration: underline; }
 }
 `;
 
-export const APP_WORKBENCH_JS = `import {
+export const APP_WORKBENCH_JS = String.raw`import {
   HARDWARE_SIMULATION_PRESETS,
   loadYggdrylBrowserWasm,
 } from "./wasm-browser.js";
 
 let wasm = null;
-let liveCatalog = null;
+let liveCatalog = window.__YGGDRYL_INITIAL_CATALOG__ || null;
 let activePresetKey = "apple_m4_max_64g";
 let activeSubTab = "explore"; // 'explore' | 'yours'
 let activeFamily = "all";
@@ -851,6 +915,8 @@ let hfSearchTimer = null;
 const HF_CATALOG_ENRICHMENT = {
   "qwen3-235b-a22b-q4": { downloads: "4.8M / mo", author: "Qwen", quants: 14, best: "Q4_K_M", tags: ["popular", "moe", "reasoning"] },
   "qwen3-30b-a3b-q4":   { downloads: "15.9M / mo", author: "Qwen", quants: 13, best: "Q4_K_M", tags: ["popular", "moe"] },
+  "qwen3-30b-a3b-q8":   { downloads: "15.9M / mo", author: "Qwen", quants: 13, best: "Q8_0", tags: ["popular", "moe"] },
+  "nemotron3-30b-a3b-q4": { downloads: "6.1M / mo", author: "nvidia", quants: 11, best: "Q4_K_M", tags: ["popular", "moe", "reasoning"] },
   "qwen3-32b-q4":       { downloads: "9.2M / mo", author: "unsloth", quants: 12, best: "Q4_K_M", tags: ["popular", "reasoning"] },
   "qwen3-14b-q4":       { downloads: "6.4M / mo", author: "bartowski", quants: 11, best: "Q4_K_M", tags: ["popular", "reasoning"] },
   "qwen3-8b-q8":        { downloads: "11.3M / mo", author: "Qwen", quants: 10, best: "Q8_0", tags: ["popular", "finetunes"] },
@@ -859,15 +925,16 @@ const HF_CATALOG_ENRICHMENT = {
   "deepseek-v3-671b-a37b-q4": { downloads: "3.4M / mo", author: "unsloth", quants: 11, best: "UD-IQ1_S", tags: ["popular", "moe", "reasoning"] },
   "deepseek-r1-70b-q4": { downloads: "8.7M / mo", author: "unsloth", quants: 14, best: "Q4_K_M", tags: ["popular", "reasoning", "finetunes"] },
   "llama-3.3-70b-q4":   { downloads: "12.6M / mo", author: "bartowski", quants: 16, best: "Q4_K_M", tags: ["popular", "finetunes"] },
+  "llama3-8b-q4":       { downloads: "9.8M / mo", author: "bartowski", quants: 12, best: "Q4_K_M", tags: ["popular"] },
   "llama-3.2-3b-q4":    { downloads: "7.9M / mo", author: "bartowski", quants: 10, best: "Q8_0", tags: ["popular"] },
   "mistral-large-123b-q4": { downloads: "2.8M / mo", author: "mistralai", quants: 10, best: "MXFP4", tags: ["popular", "reasoning"] },
   "mistral-nemo-12b-q4": { downloads: "5.7M / mo", author: "mistralai", quants: 12, best: "Q4_K_M", tags: ["popular", "finetunes"] },
+  "gemma3-27b-q4":      { downloads: "6.9M / mo", author: "google", quants: 12, best: "Q4_K_M", tags: ["popular", "finetunes"] },
   "gemma-3-27b-q4":     { downloads: "6.9M / mo", author: "google", quants: 12, best: "Q4_K_M", tags: ["popular", "finetunes"] },
   "phi-4-14b-q4":       { downloads: "4.2M / mo", author: "microsoft", quants: 10, best: "Q4_K_M", tags: ["popular", "reasoning"] },
   "smollm2-135m-q4":    { downloads: "3.1M / mo", author: "HuggingFaceTB", quants: 8, best: "Q4_K_M", tags: ["popular"] },
 };
 
-// Distinct Family Vector Logos matching modern model-family aesthetics
 function getFamilyLogoSvg(familyRaw) {
   const f = String(familyRaw || "").toLowerCase();
   if (f.includes("mistral")) {
@@ -879,13 +946,12 @@ function getFamilyLogoSvg(familyRaw) {
   if (f.includes("deep")) {
     return '<svg viewBox="0 0 36 36" fill="none"><path d="M6 20C6 13.5 11.5 9 18.5 9C24.5 9 29 12.8 30.2 17.8C31.8 17.2 33.2 16 34 14.5C33.8 18.5 31.6 21.2 28.8 22.2C27.2 25.8 23.2 28 18.2 28C11.4 28 6 24.8 6 20Z" fill="#3b82f6"/><circle cx="22.5" cy="15.5" r="1.7" fill="#eff6ff"/></svg>';
   }
-  if (f.includes("gemma") || f.includes("google")) {
+  if (f.includes("gemma") || f.includes("google") || f.includes("nemotron") || f.includes("nvidia")) {
     return '<svg viewBox="0 0 36 36" fill="none"><path d="M18 4L29 15L18 32L7 15L18 4Z" stroke="#38bdf8" stroke-width="2.8" fill="rgba(56,189,248,0.16)"/><path d="M7 15H29M18 4L13 15L18 32L23 15L18 4Z" stroke="#34d399" stroke-width="1.8"/></svg>';
   }
   if (f.includes("phi") || f.includes("smol")) {
     return '<svg viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="11" stroke="#34d399" stroke-width="3"/><path d="M18 5V31" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/></svg>';
   }
-  // Default / Qwen geometric hex-star
   return '<svg viewBox="0 0 36 36" fill="none"><path d="M18 4L29.5 11V25L18 32L6.5 25V11L18 4Z" stroke="#818cf8" stroke-width="2.8" fill="rgba(129,140,248,0.14)"/><path d="M18 9L25.5 22H10.5L18 9Z" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round"/><path d="M18 27L10.5 14H25.5L18 27Z" stroke="#6366f1" stroke-width="2.2" stroke-linejoin="round"/></svg>';
 }
 
@@ -933,56 +999,29 @@ function describeResidency(plan, totalCapacityBytes) {
   const totalFootprint = Math.max(1, vram + ram + ssd);
 
   if (kind === "unfit") {
-    return {
-      label: "Streams from SSD",
-      pct: 32,
-      dashed: true,
-      footprintBytes: totalFootprint,
-    };
+    return { label: "Streams from SSD", pct: 32, dashed: true, footprintBytes: totalFootprint };
   }
   if (kind.includes("ssd")) {
     const fastRatio = Math.min(82, Math.max(24, Math.round(((vram + ram) / totalFootprint) * 100)));
-    return {
-      label: "Streams from SSD",
-      pct: fastRatio,
-      dashed: false,
-      footprintBytes: totalFootprint,
-    };
+    return { label: "Streams from SSD", pct: fastRatio, dashed: false, footprintBytes: totalFootprint };
   }
   if (kind.includes("device_plus_host_ram")) {
     const ratio = totalCapacityBytes > 0 ? Math.min(94, Math.max(45, Math.round((totalFootprint / totalCapacityBytes) * 100))) : 72;
-    return {
-      label: "VRAM + Host RAM",
-      pct: ratio,
-      dashed: ratio > 82,
-      footprintBytes: totalFootprint,
-    };
+    return { label: "VRAM + Host RAM", pct: ratio, dashed: ratio > 82, footprintBytes: totalFootprint };
   }
   const usagePct = totalCapacityBytes > 0 ? Math.round((totalFootprint / totalCapacityBytes) * 100) : 65;
   if (usagePct > 84) {
-    return {
-      label: "Fits in memory",
-      pct: Math.min(78, usagePct),
-      dashed: true,
-      footprintBytes: totalFootprint,
-    };
+    return { label: "Fits in memory", pct: Math.min(78, usagePct), dashed: true, footprintBytes: totalFootprint };
   }
-  return {
-    label: "Fits in memory",
-    pct: 100,
-    dashed: false,
-    footprintBytes: totalFootprint,
-  };
+  return { label: "Fits in memory", pct: 100, dashed: false, footprintBytes: totalFootprint };
 }
 
 function cleanDisplayName(spec) {
   const raw = String(spec?.display_name || spec?.id || "Model");
-  return raw.replace(/\\s*\\([^)]*GGUF\\)\\s*/i, "").trim();
+  return raw.replace(/\s*\([^)]*GGUF\)\s*/i, "").trim();
 }
 
-// -----------------------------------------------------------------------------
 // Navigation & Chrome Interactions
-// -----------------------------------------------------------------------------
 const appRoot = document.getElementById("ygg-app");
 document.getElementById("rail-collapse-btn")?.addEventListener("click", () => {
   appRoot?.classList.toggle("collapsed");
@@ -1007,11 +1046,27 @@ document.querySelectorAll(".rail-item[data-view]").forEach((btn) => {
   });
 });
 
-// Honor URL hash (#data, #connections, #chat, #engine)
 const initialHash = (location.hash || "").replace(/^#/, "").trim();
 if (["models", "connections", "chat", "data", "engine"].includes(initialHash)) {
   switchView(initialHash);
 }
+
+// Install OS pill switcher (macOS/Linux vs Windows PowerShell)
+document.querySelectorAll("[data-install-os]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const osKey = btn.getAttribute("data-install-os");
+    document.querySelectorAll("[data-install-os]").forEach((b) =>
+      b.classList.toggle("active", b.getAttribute("data-install-os") === osKey)
+    );
+    const cmdCode = document.getElementById("quick-install-code");
+    const copyBtn = document.getElementById("quick-install-copy");
+    const cmd = osKey === "win"
+      ? "irm https://platob.github.io/yggdryl/install.ps1 | iex"
+      : "curl -fsSL https://platob.github.io/yggdryl/install.sh | sh";
+    if (cmdCode) cmdCode.textContent = cmd;
+    if (copyBtn) copyBtn.setAttribute("data-copy-text", cmd);
+  });
+});
 
 // Explore vs Your models toggle
 document.querySelectorAll("[data-subtab]").forEach((btn) => {
@@ -1041,7 +1096,8 @@ document.querySelectorAll("[data-family]").forEach((opt) => {
     );
     const labelSpan = document.getElementById("families-btn-label");
     if (labelSpan) {
-      labelSpan.textContent = activeFamily === "all" ? "Supported families" : "Family: " + opt.textContent.trim();
+      const firstSpan = opt.querySelector("span");
+      labelSpan.textContent = activeFamily === "all" ? "Supported families" : "Family: " + (firstSpan ? firstSpan.textContent.trim() : activeFamily);
     }
     renderModelsScreen();
   });
@@ -1111,9 +1167,7 @@ function syncMachineHeader() {
   if (diskEl) diskEl.textContent = p.diskLabel;
 }
 
-// -----------------------------------------------------------------------------
 // Live Hugging Face Hub Search + Local Filter
-// -----------------------------------------------------------------------------
 const searchInput = document.getElementById("hf-search-input");
 searchInput?.addEventListener("input", () => {
   renderModelsScreen();
@@ -1126,12 +1180,21 @@ searchInput?.addEventListener("input", () => {
   hfSearchTimer = setTimeout(() => queryLiveHuggingFace(q), 340);
 });
 
+function stripHfPrefix(raw) {
+  let s = String(raw || "").trim();
+  if (s.toLowerCase().startsWith("https://huggingface.co/")) {
+    s = s.slice("https://huggingface.co/".length);
+  } else if (s.toLowerCase().startsWith("http://huggingface.co/")) {
+    s = s.slice("http://huggingface.co/".length);
+  } else if (s.toLowerCase().startsWith("hf://")) {
+    s = s.slice("hf://".length);
+  }
+  return s.trim();
+}
+
 async function queryLiveHuggingFace(rawQuery) {
   try {
-    const cleanQ = rawQuery
-      .replace(/^https?:\/\/huggingface\.co\//i, "")
-      .replace(/^hf:\/\//i, "")
-      .trim();
+    const cleanQ = stripHfPrefix(rawQuery);
     const url = "https://huggingface.co/api/models?search=" + encodeURIComponent(cleanQ) + "&filter=gguf&sort=downloads&direction=-1&limit=8";
     const resp = await fetch(url);
     if (!resp.ok) return;
@@ -1145,7 +1208,6 @@ async function queryLiveHuggingFace(rawQuery) {
     remoteHfHits = items.map((item) => {
       const repoId = String(item.id || item.modelId || "hf/model");
       const [author, repoName] = repoId.includes("/") ? repoId.split("/") : ["hf", repoId];
-      // Estimate parameter size from repo name (e.g. 7B, 8B, 14B, 30B, 32B, 70B)
       const bMatch = /(\d+(?:\.\d+)?)\s*[bB]\b/.exec(repoName || "");
       const paramsB = bMatch ? Math.max(0.5, Number(bMatch[1])) : 8;
       const weightBytes = Math.round(paramsB * 0.58 * 1e9);
@@ -1192,9 +1254,6 @@ async function queryLiveHuggingFace(rawQuery) {
   }
 }
 
-// -----------------------------------------------------------------------------
-// Render Models Screen (Yggdryl Picks + Popular on Hugging Face)
-// -----------------------------------------------------------------------------
 function getActiveModelsAndPicks() {
   const preset = HARDWARE_SIMULATION_PRESETS[activePresetKey] || HARDWARE_SIMULATION_PRESETS.apple_m4_max_64g;
   const totalCap = preset.config.total_memory_bytes;
@@ -1209,12 +1268,12 @@ function getActiveModelsAndPicks() {
     };
   }
 
-  // Pre-WASM snapshot fallback
-  const snap = liveCatalog?.hardwareProfiles?.[activePresetKey] || liveCatalog?.hardwareProfiles?.rtx4090_workstation;
+  const snap = liveCatalog?.hardwareProfiles?.[activePresetKey] || liveCatalog?.hardwareProfiles?.apple_m4_max_64g || liveCatalog?.hardwareProfiles?.rtx4090_workstation;
   const recs = snap?.recommendations || [];
+  const allSnapModels = snap?.allModels || recs.map((r) => ({ spec: r.spec, plan: r.plan }));
   return {
     picks: recs.slice(0, 3),
-    models: recs.map((r) => ({ spec: r.spec, plan: r.plan })),
+    models: allSnapModels,
     totalCap,
   };
 }
@@ -1229,54 +1288,55 @@ function renderModelsScreen() {
   const { picks, models, totalCap } = getActiveModelsAndPicks();
   const query = (searchInput?.value || "").trim().toLowerCase();
 
-  // 1. Render Top 3 Yggdryl Picks
-  picksEl.innerHTML = picks.slice(0, 3).map((rec, idx) => {
-    const spec = rec.spec || {};
-    const plan = rec.plan || {};
-    const id = String(spec.id || plan.model_id || "model-" + idx);
-    const title = cleanDisplayName(spec);
-    const qTag = formatQuantTag(spec.precision);
-    const speed = Math.max(1, Math.round(Number(plan.estimated_decode_tok_per_sec || 25)));
-    const specBadge = formatSpecBadge(plan.speculative_method);
-    const res = describeResidency(plan, totalCap);
-    const isSel = selectedPickId === id;
+  if (picks.length > 0) {
+    picksEl.innerHTML = picks.slice(0, 3).map((rec, idx) => {
+      const spec = rec.spec || {};
+      const plan = rec.plan || {};
+      const id = String(spec.id || plan.model_id || "model-" + idx);
+      const title = cleanDisplayName(spec);
+      const qTag = formatQuantTag(spec.precision);
+      const speed = Math.max(1, Math.round(Number(plan.estimated_decode_tok_per_sec || 25)));
+      const specBadge = formatSpecBadge(plan.speculative_method);
+      const res = describeResidency(plan, totalCap);
+      const isSel = selectedPickId === id;
 
-    return '<div class="pick-card' + (isSel ? " selected" : "") + '" data-pick-id="' + escapeHtml(id) + '">' +
-      '<div>' +
-        '<div class="pick-top">' +
-          '<div class="pick-ident">' +
-            '<div class="model-logo">' + getFamilyLogoSvg(spec.family || id) + '</div>' +
-            '<div style="min-width:0">' +
-              '<div class="pick-name">' + escapeHtml(title) + '</div>' +
-              '<div class="pick-quant"><strong>' + escapeHtml(qTag.bits) + '</strong> ' + escapeHtml(qTag.code) + '</div>' +
+      return '<div class="pick-card' + (isSel ? " selected" : "") + '" data-pick-id="' + escapeHtml(id) + '">' +
+        '<div>' +
+          '<div class="pick-top">' +
+            '<div class="pick-ident">' +
+              '<div class="model-logo">' + getFamilyLogoSvg(spec.family || id) + '</div>' +
+              '<div style="min-width:0">' +
+                '<div class="pick-name">' + escapeHtml(title) + '</div>' +
+                '<div class="pick-quant"><strong>' + escapeHtml(qTag.bits) + '</strong> ' + escapeHtml(qTag.code) + '</div>' +
+              '</div>' +
             '</div>' +
+            '<span class="rank-badge">' + (idx + 1) + '</span>' +
           '</div>' +
-          '<span class="rank-badge">' + (idx + 1) + '</span>' +
         '</div>' +
-      '</div>' +
-      '<div>' +
-        '<div class="pick-mid">' +
-          '<span class="pick-speed">Est. ' + speed + ' tok/s</span>' +
-          (specBadge ? '<span class="spec-pill">⚡ ' + escapeHtml(specBadge) + '</span>' : '') +
+        '<div>' +
+          '<div class="pick-mid">' +
+            '<span class="pick-speed">Est. ' + speed + ' tok/s</span>' +
+            (specBadge ? '<span class="spec-pill">⚡ ' + escapeHtml(specBadge) + '</span>' : '') +
+          '</div>' +
+          '<div class="residency-track' + (res.dashed ? " dashed-tail" : "") + '">' +
+            '<div class="residency-fill" style="width:' + res.pct + '%"></div>' +
+          '</div>' +
+          '<div class="pick-foot">' +
+            '<span class="pick-fit-label">' + escapeHtml(res.label) + '</span>' +
+            '<span class="pick-size-label">' + escapeHtml(formatGB(res.footprintBytes)) + '</span>' +
+          '</div>' +
         '</div>' +
-        '<div class="residency-track' + (res.dashed ? " dashed-tail" : "") + '">' +
-          '<div class="residency-fill" style="width:' + res.pct + '%"></div>' +
-        '</div>' +
-        '<div class="pick-foot">' +
-          '<span class="pick-fit-label">' + escapeHtml(res.label) + '</span>' +
-          '<span class="pick-size-label">' + escapeHtml(formatGB(res.footprintBytes)) + '</span>' +
-        '</div>' +
-      '</div>' +
-    '</div>';
-  }).join("");
+      '</div>';
+    }).join("");
 
-  picksEl.querySelectorAll("[data-pick-id]").forEach((card) => {
-    card.addEventListener("click", () => {
-      const id = card.getAttribute("data-pick-id");
-      selectedPickId = selectedPickId === id ? null : id;
-      renderModelsScreen();
+    picksEl.querySelectorAll("[data-pick-id]").forEach((card) => {
+      card.addEventListener("click", () => {
+        const id = card.getAttribute("data-pick-id");
+        selectedPickId = selectedPickId === id ? null : id;
+        renderModelsScreen();
+      });
     });
-  });
+  }
 
   if (drawerEl) {
     const activePick = picks.find((p) => String(p.spec?.id || p.plan?.model_id) === selectedPickId);
@@ -1286,7 +1346,7 @@ function renderModelsScreen() {
       const pullCmd = "yggdryl pull " + s.id + " --context " + Math.round(Number(pl.served_context_tokens || 65536) / 1024) + "K";
       drawerEl.classList.add("open");
       drawerEl.innerHTML =
-        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">' +
           '<strong>3-Tier Placement Plan — ' + escapeHtml(cleanDisplayName(s)) + '</strong>' +
           '<span style="font-family:var(--app-mono);font-size:12px;color:var(--app-cyan-bright)">Context: ' +
             Math.round(Number(pl.served_context_tokens || 32768) / 1024) + 'K of ' +
@@ -1309,7 +1369,6 @@ function renderModelsScreen() {
     }
   }
 
-  // 2. Combine WASM catalog + any live Hugging Face search hits
   const combined = [...models];
   for (const hit of remoteHfHits) {
     if (!combined.some((m) => String(m.spec?.location?.repo_id || "").toLowerCase() === String(hit.spec.id).toLowerCase())) {
@@ -1342,81 +1401,87 @@ function renderModelsScreen() {
     filtered.sort((a, b) => weightOf(a) - weightOf(b));
   }
 
-  listEl.innerHTML = filtered.map((entry) => {
-    const spec = entry.spec || {};
-    const plan = entry.plan || {};
-    const id = String(spec.id || "model");
-    const meta = entry.hfMeta || HF_CATALOG_ENRICHMENT[id] || {
-      downloads: "1.4M / mo",
-      author: String(spec.location?.repo_id || "Qwen/GGUF").split("/")[0],
-      quants: 10,
-      best: String(spec.precision || "Q4_K_M").toUpperCase(),
-    };
-    const repoId = String(spec.location?.repo_id || id);
-    const weightFallback = Math.max(80_000_000, Number(spec.params_millions || 7000) * 580_000);
-    const res = describeResidency(plan, totalCap);
-    const footprint = (Number(plan.vram_bytes || 0) + Number(plan.host_ram_bytes || 0) + Number(plan.ssd_streamed_bytes || 0)) || weightFallback;
-    const tokS = Number(plan.estimated_decode_tok_per_sec || 0);
-    const speedStr = tokS > 0 ? "Est. " + Math.max(1, Math.round(tokS)) + " tok/s" : "Est. 4 tok/s";
-    const isExp = expandedRowIds.has(id);
-    const pullCmd = "yggdryl pull " + id;
-    const askCmd = 'yggdryl ask -m ' + id + ' "Explain our Apache Iceberg v3 schema"';
+  if (filtered.length > 0 || query) {
+    listEl.innerHTML = filtered.length === 0
+      ? '<div class="app-panel" style="color:var(--app-muted)">No models matched "' + escapeHtml(query) + '". Try searching "qwen", "deepseek", "llama", or "mistral".</div>'
+      : filtered.map((entry) => {
+        const spec = entry.spec || {};
+        const plan = entry.plan || {};
+        const id = String(spec.id || "model");
+        const meta = entry.hfMeta || HF_CATALOG_ENRICHMENT[id] || {
+          downloads: "1.4M / mo",
+          author: String(spec.location?.repo_id || "Qwen/GGUF").split("/")[0],
+          quants: 10,
+          best: String(spec.precision || "Q4_K_M").toUpperCase(),
+        };
+        const repoId = String(spec.location?.repo_id || id);
+        const weightFallback = Math.max(80_000_000, Number(spec.params_millions || 7000) * 580_000);
+        const res = describeResidency(plan, totalCap);
+        const footprint = (Number(plan.vram_bytes || 0) + Number(plan.host_ram_bytes || 0) + Number(plan.ssd_streamed_bytes || 0)) || weightFallback;
+        const tokS = Number(plan.estimated_decode_tok_per_sec || 0);
+        const speedStr = tokS > 0 ? "Est. " + Math.max(1, Math.round(tokS)) + " tok/s" : "Est. 4 tok/s";
+        const isExp = expandedRowIds.has(id);
+        const pullCmd = "yggdryl pull " + id;
+        const askCmd = 'yggdryl ask -m ' + id + ' "Explain our Apache Iceberg v3 schema"';
 
-    return '<div class="hf-row-card' + (isExp ? " expanded" : "") + '" data-row-id="' + escapeHtml(id) + '">' +
-      '<div class="hf-row-main">' +
-        '<div class="hf-row-ident">' +
-          '<div class="model-logo">' + getFamilyLogoSvg(spec.family || id) + '</div>' +
-          '<div style="min-width:0">' +
-            '<div class="hf-row-title">' + escapeHtml(cleanDisplayName(spec)) + '</div>' +
-            '<div class="hf-row-sub">' +
-              '<span>↓ ' + escapeHtml(meta.downloads) + '</span>' +
-              '<span>·</span>' +
-              '<a href="https://huggingface.co/' + escapeHtml(repoId) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()" style="color:var(--app-muted)">' + escapeHtml(meta.author) + ' ↗</a>' +
-              '<span>·</span>' +
-              '<span>' + escapeHtml(String(meta.quants)) + ' quants</span>' +
+        return '<div class="hf-row-card' + (isExp ? " expanded" : "") + '" data-row-id="' + escapeHtml(id) + '">' +
+          '<div class="hf-row-main">' +
+            '<div class="hf-row-ident">' +
+              '<div class="model-logo">' + getFamilyLogoSvg(spec.family || id) + '</div>' +
+              '<div style="min-width:0">' +
+                '<div class="hf-row-title">' + escapeHtml(cleanDisplayName(spec)) + '</div>' +
+                '<div class="hf-row-sub">' +
+                  '<span>↓ ' + escapeHtml(meta.downloads) + '</span>' +
+                  '<span>·</span>' +
+                  '<a href="https://huggingface.co/' + escapeHtml(repoId) + '" target="_blank" rel="noopener noreferrer" data-ext-link="1" style="color:var(--app-muted)">' + escapeHtml(meta.author) + ' ↗</a>' +
+                  '<span>·</span>' +
+                  '<span>' + escapeHtml(String(meta.quants)) + ' quants</span>' +
+                '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="hf-metric-col">' +
+              '<div class="hf-metric-val">' + escapeHtml(speedStr) + '</div>' +
+              '<div class="hf-metric-sub">' + escapeHtml(res.label) + '</div>' +
+            '</div>' +
+            '<div class="hf-metric-col hf-size-col">' +
+              '<div class="hf-metric-val">' + escapeHtml(formatGB(footprint)) + '</div>' +
+              '<div class="hf-metric-sub">Best: ' + escapeHtml(meta.best) + '</div>' +
+            '</div>' +
+            '<div class="hf-chevron">' +
+              '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>' +
             '</div>' +
           '</div>' +
-        '</div>' +
-        '<div class="hf-metric-col">' +
-          '<div class="hf-metric-val">' + escapeHtml(speedStr) + '</div>' +
-          '<div class="hf-metric-sub">' + escapeHtml(res.label) + '</div>' +
-        '</div>' +
-        '<div class="hf-metric-col hf-size-col">' +
-          '<div class="hf-metric-val">' + escapeHtml(formatGB(footprint)) + '</div>' +
-          '<div class="hf-metric-sub">Best: ' + escapeHtml(meta.best) + '</div>' +
-        '</div>' +
-        '<div class="hf-chevron">' +
-          '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>' +
-        '</div>' +
-      '</div>' +
-      '<div class="hf-row-detail">' +
-        '<div class="tier-mini-grid">' +
-          '<div class="tier-mini-box"><div class="tier-mini-title">Placement Strategy</div><div class="tier-mini-val">' + escapeHtml(String(plan.mode?.kind || "tiered")) + '</div></div>' +
-          '<div class="tier-mini-box"><div class="tier-mini-title">Negotiated Context</div><div class="tier-mini-val">' + (Number(plan.served_context_tokens || 0) > 0 ? Math.round(Number(plan.served_context_tokens) / 1024) + "K tokens" : "Auto-stream") + '</div></div>' +
-          '<div class="tier-mini-box"><div class="tier-mini-title">KV Precision</div><div class="tier-mini-val">' + escapeHtml(String(plan.kv_precision || "q8_0").toUpperCase()) + '</div></div>' +
-          '<div class="tier-mini-box"><div class="tier-mini-title">Hugging Face Repo</div><div class="tier-mini-val" style="font-size:12px">' + escapeHtml(repoId) + '</div></div>' +
-        '</div>' +
-        '<div class="cli-strip">' +
-          '<code>' + escapeHtml(pullCmd + " && " + askCmd) + '</code>' +
-          '<button type="button" class="ygg-btn" data-copy-text="' + escapeHtml(pullCmd) + '">Copy Pull Command</button>' +
-        '</div>' +
-      '</div>' +
-    '</div>';
-  }).join("");
+          '<div class="hf-row-detail">' +
+            '<div class="tier-mini-grid">' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">Placement Strategy</div><div class="tier-mini-val">' + escapeHtml(String(plan.mode?.kind || "tiered")) + '</div></div>' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">Negotiated Context</div><div class="tier-mini-val">' + (Number(plan.served_context_tokens || 0) > 0 ? Math.round(Number(plan.served_context_tokens) / 1024) + "K tokens" : "Auto-stream") + '</div></div>' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">KV Precision</div><div class="tier-mini-val">' + escapeHtml(String(plan.kv_precision || "q8_0").toUpperCase()) + '</div></div>' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">Hugging Face Repo</div><div class="tier-mini-val" style="font-size:12px">' + escapeHtml(repoId) + '</div></div>' +
+            '</div>' +
+            '<div class="cli-strip">' +
+              '<code>' + escapeHtml(pullCmd + " && " + askCmd) + '</code>' +
+              '<button type="button" class="ygg-btn" data-copy-text="' + escapeHtml(pullCmd) + '">Copy Pull Command</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+      }).join("");
 
-  listEl.querySelectorAll(".hf-row-main").forEach((rowMain) => {
-    rowMain.addEventListener("click", () => {
-      const card = rowMain.closest(".hf-row-card");
-      const id = card?.getAttribute("data-row-id");
-      if (!id) return;
-      if (expandedRowIds.has(id)) expandedRowIds.delete(id);
-      else expandedRowIds.add(id);
-      renderModelsScreen();
+    listEl.querySelectorAll("[data-ext-link]").forEach((a) => {
+      a.addEventListener("click", (e) => e.stopPropagation());
     });
-  });
+    listEl.querySelectorAll(".hf-row-main").forEach((rowMain) => {
+      rowMain.addEventListener("click", () => {
+        const card = rowMain.closest(".hf-row-card");
+        const id = card?.getAttribute("data-row-id");
+        if (!id) return;
+        if (expandedRowIds.has(id)) expandedRowIds.delete(id);
+        else expandedRowIds.add(id);
+        renderModelsScreen();
+      });
+    });
+  }
 
-  // 3. Populate "Your models" subtab
-  if (yoursEl) {
+  if (yoursEl && picks.length > 0) {
     yoursEl.innerHTML = picks.map((r) => {
       const s = r.spec || {};
       const pl = r.plan || {};
@@ -1453,7 +1518,6 @@ function bindCopyButtons() {
   });
 }
 
-// Local .gguf / .safetensors file header inspector in "Your models"
 document.getElementById("header-file-input")?.addEventListener("change", async (e) => {
   const out = document.getElementById("header-inspect-out");
   const file = e.target.files?.[0];
@@ -1471,9 +1535,6 @@ document.getElementById("header-file-input")?.addEventListener("change", async (
   }
 });
 
-// -----------------------------------------------------------------------------
-// Engine & MemoryLedger Screen
-// -----------------------------------------------------------------------------
 function renderEngineScreen() {
   const out = document.getElementById("engine-ledger-out");
   const cards = document.getElementById("engine-tier-cards");
@@ -1507,11 +1568,7 @@ function renderEngineScreen() {
 document.getElementById("engine-admit-btn")?.addEventListener("click", () => {
   if (!wasm) return;
   const modelId = document.getElementById("engine-model-id")?.value.trim() || "qwen3-8b-q4";
-  try {
-    wasm.rpc("engine.admit", { model: modelId });
-  } catch {
-    // ignore if unfit on current simulated machine
-  }
+  try { wasm.rpc("engine.admit", { model: modelId }); } catch {}
   renderEngineScreen();
 });
 
@@ -1521,9 +1578,7 @@ document.getElementById("engine-flex-btn")?.addEventListener("click", () => {
   renderEngineScreen();
 });
 
-// -----------------------------------------------------------------------------
 // Universal Data I/O, SQL Expressions & Apache Iceberg v3 Screen
-// -----------------------------------------------------------------------------
 document.getElementById("app-io-demo-btn")?.addEventListener("click", () => {
   const out = document.getElementById("app-io-out");
   if (!out || !wasm) return;
@@ -1604,9 +1659,7 @@ document.getElementById("app-sql-ice-btn")?.addEventListener("click", () => {
   }
 });
 
-// -----------------------------------------------------------------------------
 // Chat & @A2A Specialist Router Simulator
-// -----------------------------------------------------------------------------
 document.getElementById("chat-send-btn")?.addEventListener("click", async () => {
   const promptInput = document.getElementById("chat-prompt-input");
   const endpointInput = document.getElementById("chat-endpoint-input");
@@ -1626,12 +1679,12 @@ document.getElementById("chat-send-btn")?.addEventListener("click", async () => 
   }
 
   const uuid = wasm ? wasm.uuidV7() : "01941f2a-7c00-7000-8000-yggdryl";
-  const endpoint = (endpointInput?.value || "").trim();
+  const endpoint = (endpointInput?.value || "").trim().replace(/\/+$/, "");
 
-  let reply = "[@A2A MoeRouter Selected: " + specialist + " · Frame UUIDv7: " + uuid + "]\\n";
+  let reply = "[@A2A MoeRouter Selected: " + specialist + " · Frame UUIDv7: " + uuid + "]\n";
   if (endpoint) {
     try {
-      const resp = await fetch(endpoint.replace(/\\/+$/, "") + "/v1/chat/completions", {
+      const resp = await fetch(endpoint + "/v1/chat/completions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1645,25 +1698,28 @@ document.getElementById("chat-send-btn")?.addEventListener("click", async () => 
       reply += "Could not reach local daemon at " + endpoint + " (" + (err?.message || err) + "). Start it locally with: yggdryl serve --background";
     }
   } else {
-    reply += "Browser @A2A route preview ready. To stream live local LLM tokens, run 'yggdryl serve --background' and enter http://127.0.0.1:41117 above, or run:\\n  yggdryl ask " + JSON.stringify(text);
+    reply += "Browser @A2A route preview ready. To stream live local LLM tokens, run 'yggdryl serve --background' and enter http://127.0.0.1:41117 above, or run:\n  yggdryl ask " + JSON.stringify(text);
   }
 
-  logEl.textContent = "> " + text + "\\n\\n" + reply + "\\n\\n" + logEl.textContent;
+  logEl.textContent = "> " + text + "\n\n" + reply + "\n\n" + logEl.textContent;
   promptInput.value = "";
 });
 
-// -----------------------------------------------------------------------------
-// Boot Sequence: Instant Snapshot -> Live Rust WebAssembly (.wasm.gz)
-// -----------------------------------------------------------------------------
+// Boot Sequence: Instant Pre-Embedded Hydration -> Live Rust WebAssembly (.wasm.gz)
 (async () => {
   syncMachineHeader();
-  try {
-    const snapResp = await fetch("./assets/live-catalog.json");
-    if (snapResp.ok) {
-      liveCatalog = await snapResp.json();
-      renderModelsScreen();
-    }
-  } catch {}
+  if (liveCatalog) {
+    renderModelsScreen();
+  } else {
+    try {
+      const snapResp = await fetch("./assets/live-catalog.json");
+      if (snapResp.ok) {
+        liveCatalog = await snapResp.json();
+        renderModelsScreen();
+      }
+    } catch {}
+  }
+  bindCopyButtons();
 
   const badge = document.getElementById("wasm-live-badge");
   const badgeText = document.getElementById("wasm-live-text");
@@ -1682,16 +1738,205 @@ document.getElementById("chat-send-btn")?.addEventListener("click", async () => 
     renderModelsScreen();
     renderEngineScreen();
   } catch {
-    if (badgeText) badgeText.textContent = "Catalog Snapshot";
+    if (badgeText) badgeText.textContent = "Catalog Ready";
   }
-  bindCopyButtons();
 })();
 `;
+
+function ssrFamilyLogoSvg(familyRaw: string): string {
+  const f = String(familyRaw || "").toLowerCase();
+  if (f.includes("mistral")) {
+    return '<svg viewBox="0 0 36 36" fill="none"><rect x="4" y="6" width="6" height="6" fill="#fbbf24"/><rect x="26" y="6" width="6" height="6" fill="#fbbf24"/><rect x="4" y="12" width="12" height="6" fill="#f97316"/><rect x="20" y="12" width="12" height="6" fill="#f97316"/><rect x="4" y="18" width="28" height="6" fill="#ef4444"/><rect x="4" y="24" width="8" height="6" fill="#dc2626"/><rect x="14" y="24" width="8" height="6" fill="#dc2626"/><rect x="24" y="24" width="8" height="6" fill="#dc2626"/></svg>';
+  }
+  if (f.includes("llama") || f.includes("meta")) {
+    return '<svg viewBox="0 0 36 36" fill="none"><path d="M18 19.5C15.2 15 12.2 12 8.8 12C5.5 12 3.5 14.7 3.5 18.3C3.5 22.1 5.7 24.5 8.8 24.5C11.8 24.5 14.6 22.1 18 16.8C21.4 22.1 24.2 24.5 27.2 24.5C30.3 24.5 32.5 22.1 32.5 18.3C32.5 14.7 30.5 12 27.2 12C23.8 12 20.8 15 18 19.5Z" stroke="#0ea5e9" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  }
+  if (f.includes("deep")) {
+    return '<svg viewBox="0 0 36 36" fill="none"><path d="M6 20C6 13.5 11.5 9 18.5 9C24.5 9 29 12.8 30.2 17.8C31.8 17.2 33.2 16 34 14.5C33.8 18.5 31.6 21.2 28.8 22.2C27.2 25.8 23.2 28 18.2 28C11.4 28 6 24.8 6 20Z" fill="#3b82f6"/><circle cx="22.5" cy="15.5" r="1.7" fill="#eff6ff"/></svg>';
+  }
+  if (f.includes("gemma") || f.includes("google") || f.includes("nemotron") || f.includes("nvidia")) {
+    return '<svg viewBox="0 0 36 36" fill="none"><path d="M18 4L29 15L18 32L7 15L18 4Z" stroke="#38bdf8" stroke-width="2.8" fill="rgba(56,189,248,0.16)"/><path d="M7 15H29M18 4L13 15L18 32L23 15L18 4Z" stroke="#34d399" stroke-width="1.8"/></svg>';
+  }
+  if (f.includes("phi") || f.includes("smol")) {
+    return '<svg viewBox="0 0 36 36" fill="none"><circle cx="18" cy="18" r="11" stroke="#34d399" stroke-width="3"/><path d="M18 5V31" stroke="#38bdf8" stroke-width="3" stroke-linecap="round"/></svg>';
+  }
+  return '<svg viewBox="0 0 36 36" fill="none"><path d="M18 4L29.5 11V25L18 32L6.5 25V11L18 4Z" stroke="#818cf8" stroke-width="2.8" fill="rgba(129,140,248,0.14)"/><path d="M18 9L25.5 22H10.5L18 9Z" stroke="#a78bfa" stroke-width="2.2" stroke-linejoin="round"/><path d="M18 27L10.5 14H25.5L18 27Z" stroke="#6366f1" stroke-width="2.2" stroke-linejoin="round"/></svg>';
+}
+
+function ssrFormatGB(bytes: unknown): string {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return "0.1 GB";
+  const gb = n / 1e9;
+  if (gb >= 100) return `${Math.round(gb)} GB`;
+  if (gb >= 10) return `${gb.toFixed(1)} GB`;
+  if (gb >= 1) return `${gb.toFixed(2).replace(/0$/, "")} GB`;
+  return `${Math.max(0.1, n / 1e6).toFixed(0)} MB`;
+}
+
+const SSR_HF_META: Record<string, { downloads: string; author: string; quants: number; best: string }> = {
+  "qwen3-235b-a22b-q4": { downloads: "4.8M / mo", author: "Qwen", quants: 14, best: "Q4_K_M" },
+  "qwen3-30b-a3b-q4": { downloads: "15.9M / mo", author: "Qwen", quants: 13, best: "Q4_K_M" },
+  "qwen3-30b-a3b-q8": { downloads: "15.9M / mo", author: "Qwen", quants: 13, best: "Q8_0" },
+  "nemotron3-30b-a3b-q4": { downloads: "6.1M / mo", author: "nvidia", quants: 11, best: "Q4_K_M" },
+  "qwen3-32b-q4": { downloads: "9.2M / mo", author: "unsloth", quants: 12, best: "Q4_K_M" },
+  "qwen3-14b-q4": { downloads: "6.4M / mo", author: "bartowski", quants: 11, best: "Q4_K_M" },
+  "qwen3-8b-q8": { downloads: "11.3M / mo", author: "Qwen", quants: 10, best: "Q8_0" },
+  "qwen3-8b-q4": { downloads: "14.1M / mo", author: "Qwen", quants: 13, best: "Q4_K_M" },
+  "qwen3-4b-q4": { downloads: "5.1M / mo", author: "Qwen", quants: 9, best: "Q4_K_M" },
+  "deepseek-v3-671b-a37b-q4": { downloads: "3.4M / mo", author: "unsloth", quants: 11, best: "UD-IQ1_S" },
+  "deepseek-r1-70b-q4": { downloads: "8.7M / mo", author: "unsloth", quants: 14, best: "Q4_K_M" },
+  "llama-3.3-70b-q4": { downloads: "12.6M / mo", author: "bartowski", quants: 16, best: "Q4_K_M" },
+  "llama3-8b-q4": { downloads: "9.8M / mo", author: "bartowski", quants: 12, best: "Q4_K_M" },
+  "llama-3.2-3b-q4": { downloads: "7.9M / mo", author: "bartowski", quants: 10, best: "Q8_0" },
+  "mistral-large-123b-q4": { downloads: "2.8M / mo", author: "mistralai", quants: 10, best: "MXFP4" },
+  "mistral-nemo-12b-q4": { downloads: "5.7M / mo", author: "mistralai", quants: 12, best: "Q4_K_M" },
+  "gemma3-27b-q4": { downloads: "6.9M / mo", author: "google", quants: 12, best: "Q4_K_M" },
+  "gemma-3-27b-q4": { downloads: "6.9M / mo", author: "google", quants: 12, best: "Q4_K_M" },
+  "phi-4-14b-q4": { downloads: "4.2M / mo", author: "microsoft", quants: 10, best: "Q4_K_M" },
+  "smollm2-135m-q4": { downloads: "3.1M / mo", author: "HuggingFaceTB", quants: 8, best: "Q4_K_M" },
+};
+
+export function prerenderAppModelsHtml(
+  picks: Array<Record<string, unknown>>,
+  models: Array<Record<string, unknown>>,
+  totalCapacityBytes = 64 * 1024 ** 3,
+): { picksHtml: string; rowsHtml: string } {
+  const describeRes = (plan: Record<string, unknown>) => {
+    const modeObj = plan["mode"] as Record<string, unknown> | undefined;
+    const kind = String(modeObj?.["kind"] ?? plan["residency_mode"] ?? "whole_in_device").toLowerCase();
+    const vram = Number(plan["vram_bytes"] ?? 0);
+    const ram = Number(plan["host_ram_bytes"] ?? 0);
+    const ssd = Number(plan["ssd_streamed_bytes"] ?? 0);
+    const totalFootprint = Math.max(1, vram + ram + ssd);
+    if (kind === "unfit" || kind.includes("ssd")) {
+      const pct = kind === "unfit" ? 32 : Math.min(82, Math.max(24, Math.round(((vram + ram) / totalFootprint) * 100)));
+      return { label: "Streams from SSD", pct, dashed: kind === "unfit", footprintBytes: totalFootprint };
+    }
+    if (kind.includes("device_plus_host_ram")) {
+      const ratio = Math.min(94, Math.max(45, Math.round((totalFootprint / totalCapacityBytes) * 100)));
+      return { label: "VRAM + Host RAM", pct: ratio, dashed: ratio > 82, footprintBytes: totalFootprint };
+    }
+    const usagePct = Math.round((totalFootprint / totalCapacityBytes) * 100);
+    if (usagePct > 84) {
+      return { label: "Fits in memory", pct: Math.min(78, usagePct), dashed: true, footprintBytes: totalFootprint };
+    }
+    return { label: "Fits in memory", pct: 100, dashed: false, footprintBytes: totalFootprint };
+  };
+
+  const picksHtml = picks
+    .slice(0, 3)
+    .map((rec, idx) => {
+      const spec = (rec["spec"] as Record<string, unknown> | undefined) ?? {};
+      const plan = (rec["plan"] as Record<string, unknown> | undefined) ?? {};
+      const id = String(spec["id"] ?? plan["model_id"] ?? `model-${idx}`);
+      const title = String(spec["display_name"] ?? id).replace(/\s*\([^)]*GGUF\)\s*/i, "").trim();
+      const prec = String(spec["precision"] ?? "q4_k_m").toUpperCase();
+      const bits = prec.includes("8") ? "8-bit" : prec.includes("6") ? "6-bit" : prec.includes("16") ? "16-bit" : "4-bit";
+      const speed = Math.max(1, Math.round(Number(plan["estimated_decode_tok_per_sec"] ?? 25)));
+      const specMethod = String(plan["speculative_method"] ?? "").toLowerCase();
+      const specBadge = specMethod.includes("flash")
+        ? "DFlash 2"
+        : specMethod.includes("mtp")
+          ? "MTP"
+          : specMethod.includes("lookup") || specMethod.includes("ngram")
+            ? "PromptLookup"
+            : "";
+      const res = describeRes(plan);
+
+      return `<div class="pick-card" data-pick-id="${escapeHtml(id)}">
+        <div>
+          <div class="pick-top">
+            <div class="pick-ident">
+              <div class="model-logo">${ssrFamilyLogoSvg(String(spec["family"] ?? id))}</div>
+              <div style="min-width:0">
+                <div class="pick-name">${escapeHtml(title)}</div>
+                <div class="pick-quant"><strong>${escapeHtml(bits)}</strong> ${escapeHtml(prec)}</div>
+              </div>
+            </div>
+            <span class="rank-badge">${idx + 1}</span>
+          </div>
+        </div>
+        <div>
+          <div class="pick-mid">
+            <span class="pick-speed">Est. ${speed} tok/s</span>
+            ${specBadge ? `<span class="spec-pill">&#9889; ${escapeHtml(specBadge)}</span>` : ""}
+          </div>
+          <div class="residency-track${res.dashed ? " dashed-tail" : ""}">
+            <div class="residency-fill" style="width:${res.pct}%"></div>
+          </div>
+          <div class="pick-foot">
+            <span class="pick-fit-label">${escapeHtml(res.label)}</span>
+            <span class="pick-size-label">${escapeHtml(ssrFormatGB(res.footprintBytes))}</span>
+          </div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const rowsHtml = models
+    .map((entry) => {
+      const spec = (entry["spec"] as Record<string, unknown> | undefined) ?? {};
+      const plan = (entry["plan"] as Record<string, unknown> | undefined) ?? {};
+      const id = String(spec["id"] ?? "model");
+      const loc = (spec["location"] as Record<string, unknown> | undefined) ?? {};
+      const repoId = String(loc["repo_id"] ?? id);
+      const meta = SSR_HF_META[id] ?? {
+        downloads: "1.4M / mo",
+        author: repoId.split("/")[0] || "Qwen",
+        quants: 10,
+        best: String(spec["precision"] ?? "Q4_K_M").toUpperCase(),
+      };
+      const title = String(spec["display_name"] ?? id).replace(/\s*\([^)]*GGUF\)\s*/i, "").trim();
+      const weightFallback = Math.max(80_000_000, Number(spec["params_millions"] ?? 7000) * 580_000);
+      const res = describeRes(plan);
+      const footprint =
+        Number(plan["vram_bytes"] ?? 0) +
+          Number(plan["host_ram_bytes"] ?? 0) +
+          Number(plan["ssd_streamed_bytes"] ?? 0) || weightFallback;
+      const tokS = Number(plan["estimated_decode_tok_per_sec"] ?? 0);
+      const speedStr = tokS > 0 ? `Est. ${Math.max(1, Math.round(tokS))} tok/s` : "Est. 4 tok/s";
+
+      return `<div class="hf-row-card" data-row-id="${escapeHtml(id)}">
+        <div class="hf-row-main">
+          <div class="hf-row-ident">
+            <div class="model-logo">${ssrFamilyLogoSvg(String(spec["family"] ?? id))}</div>
+            <div style="min-width:0">
+              <div class="hf-row-title">${escapeHtml(title)}</div>
+              <div class="hf-row-sub">
+                <span>&darr; ${escapeHtml(meta.downloads)}</span>
+                <span>&middot;</span>
+                <a href="https://huggingface.co/${escapeHtml(repoId)}" target="_blank" rel="noopener noreferrer" data-ext-link="1" style="color:var(--app-muted)">${escapeHtml(meta.author)} &nearr;</a>
+                <span>&middot;</span>
+                <span>${meta.quants} quants</span>
+              </div>
+            </div>
+          </div>
+          <div class="hf-metric-col">
+            <div class="hf-metric-val">${escapeHtml(speedStr)}</div>
+            <div class="hf-metric-sub">${escapeHtml(res.label)}</div>
+          </div>
+          <div class="hf-metric-col hf-size-col">
+            <div class="hf-metric-val">${escapeHtml(ssrFormatGB(footprint))}</div>
+            <div class="hf-metric-sub">Best: ${escapeHtml(meta.best)}</div>
+          </div>
+          <div class="hf-chevron">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"/></svg>
+          </div>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  return { picksHtml, rowsHtml };
+}
 
 export function renderYggdrylAppIndexHtml(params: {
   version: string;
   repoUrl: string;
   cliCommandCount: number;
+  initialCatalogJson?: string;
+  prerenderedPicksHtml?: string;
+  prerenderedRowsHtml?: string;
 }): string {
   const harnesses = [
     { name: "Claude Code", id: "claude-code", desc: "Anthropic terminal coding agent via local /v1 & /mcp" },
@@ -1714,6 +1959,10 @@ export function renderYggdrylAppIndexHtml(params: {
       </div>`,
     )
     .join("\n");
+
+  const safeInlineCatalogScript = params.initialCatalogJson
+    ? `<script>window.__YGGDRYL_INITIAL_CATALOG__ = ${params.initialCatalogJson.replace(/<\//g, "<\\/")};</script>\n  `
+    : "";
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -1818,8 +2067,24 @@ export function renderYggdrylAppIndexHtml(params: {
           <button type="button" id="machine-switch-btn" class="machine-switch-btn">Switch machine &#9662;</button>
           <span id="wasm-live-badge" class="wasm-live-badge loading">
             <span class="wasm-dot-sm"></span>
-            <span id="wasm-live-text">Loading WASM...</span>
+            <span id="wasm-live-text">Hydrating WASM...</span>
           </span>
+        </div>
+
+        <!-- 1-Click Cross-Platform CLI Install & Portal Navigation Bar -->
+        <div class="quick-install-bar">
+          <div class="quick-install-left">
+            <div class="install-os-toggle" role="tablist" aria-label="Install OS">
+              <button type="button" class="install-os-btn active" data-install-os="unix">macOS / Linux</button>
+              <button type="button" class="install-os-btn" data-install-os="win">Windows</button>
+            </div>
+            <code id="quick-install-code" class="quick-install-code">curl -fsSL https://platob.github.io/yggdryl/install.sh | sh</code>
+          </div>
+          <div class="quick-install-actions">
+            <button type="button" id="quick-install-copy" class="ygg-btn ygg-btn-primary" data-copy-text="curl -fsSL https://platob.github.io/yggdryl/install.sh | sh">Copy Install</button>
+            <a class="ygg-btn" href="./playground.html">5-Lab WASM Bench &nearr;</a>
+            <a class="ygg-btn" href="./docs-home.html">12-Chapter Docs &nearr;</a>
+          </div>
         </div>
 
         <!-- Explore Sub-Pane -->
@@ -1852,7 +2117,7 @@ export function renderYggdrylAppIndexHtml(params: {
           <div class="sec-heading-row">
             <h2 class="sec-heading"><span class="star-cyan">&#9733;</span><span>Yggdryl Picks</span></h2>
           </div>
-          <div id="picks-grid" class="picks-grid"></div>
+          <div id="picks-grid" class="picks-grid">${params.prerenderedPicksHtml ?? ""}</div>
           <div id="pick-drawer" class="pick-drawer"></div>
 
           <!-- Popular on Hugging Face -->
@@ -1866,7 +2131,7 @@ export function renderYggdrylAppIndexHtml(params: {
               <button type="button" id="sort-models-btn" class="sort-icon-btn" title="Cycle Sort Order">&#8645; Rank</button>
             </div>
           </div>
-          <div id="hf-models-list" class="hf-list"></div>
+          <div id="hf-models-list" class="hf-list">${params.prerenderedRowsHtml ?? ""}</div>
         </div>
 
         <!-- Your Models Sub-Pane -->
@@ -2031,8 +2296,9 @@ export function renderYggdrylAppIndexHtml(params: {
     </div>
   </div>
 
-  <script type="module" src="./assets/app-workbench.js"></script>
+  ${safeInlineCatalogScript}<script type="module" src="./assets/app-workbench.js"></script>
 </body>
 </html>
 `;
 }
+

@@ -494,7 +494,9 @@ impl DaemonService {
 
             // URI & MediaType, Cloud, Config, MCP
             "uri.inspect" => self.rpc_uri_inspect(&params).await,
-            "aws.status" => self.rpc_aws_status(),
+            "aws.status" => self.rpc_aws_status(&params),
+            "aws.validate" => self.rpc_aws_validate(&params).await,
+            "aws.s3tables" => self.rpc_aws_s3tables(&params).await,
             "hf.status" => self.rpc_hf_status(),
             "hf.configure" => self.rpc_hf_configure(&params).await,
             "config.show" => self.rpc_config_show(),
@@ -3932,20 +3934,119 @@ impl DaemonService {
         }))
     }
 
-    fn rpc_aws_status(&self) -> Result<Value> {
-        let cfg = self.current_config();
-        let ctx = global_aws_context();
-        let cred_source = ctx.resolve_credentials_sync().map(|c| c.source);
+    fn rpc_aws_status(&self, params: &Value) -> Result<Value> {
+        let mut aws_cfg = self.current_config().aws;
+        if aws_cfg.has_credential_source() {
+            aws_cfg.enabled = true;
+        }
+        if let Some(prof) = opt_str(params, "profile").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.enabled = true;
+            aws_cfg.profile = Some(prof.trim().to_string());
+        }
+        let ctx = if opt_str(params, "profile").is_some() || !global_aws_context().config().enabled
+        {
+            Arc::new(yggdryl::aws::AwsContext::new(aws_cfg.clone())?)
+        } else {
+            global_aws_context()
+        };
+        let resolved_cred = ctx.resolve_credentials_sync();
+        let region = resolved_cred
+            .as_ref()
+            .map(|c| c.region.clone())
+            .filter(|r| !r.trim().is_empty())
+            .unwrap_or_else(|| aws_cfg.region.clone());
+        let cred_source = resolved_cred.map(|c| c.source);
         Ok(json!({
-            "enabled": cfg.aws.enabled,
-            "ready": cfg.aws.is_ready(),
-            "region": cfg.aws.region,
-            "backend": cfg.aws.backend,
-            "s3_bucket": cfg.aws.s3_bucket,
-            "default_remote_model": cfg.aws.default_remote_model,
+            "enabled": aws_cfg.enabled || cred_source.is_some(),
+            "ready": aws_cfg.is_ready() || cred_source.is_some(),
+            "region": region,
+            "backend": aws_cfg.backend,
+            "s3_bucket": aws_cfg.s3_bucket,
+            "default_remote_model": aws_cfg.default_remote_model,
             "credential_source": cred_source,
+            "supported_scopes": ["s3", "s3tables", "bedrock", "sagemaker", "sts"],
             "cache_stats": ctx.stats(),
         }))
+    }
+
+    async fn rpc_aws_validate(&self, params: &Value) -> Result<Value> {
+        let mut aws_cfg = self.current_config().aws;
+        aws_cfg.enabled = true;
+        if let Some(prof) = opt_str(params, "profile").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.profile = Some(prof.trim().to_string());
+        }
+        if let Some(reg) = opt_str(params, "region").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.region = reg.trim().to_string();
+        }
+        yggdryl::aws::configure_global_aws(aws_cfg);
+        let ctx = global_aws_context();
+
+        let s3_bucket = opt_str(params, "s3_bucket")
+            .or_else(|| opt_str(params, "bucket"))
+            .map(ToString::to_string)
+            .or_else(|| ctx.config().s3_bucket.clone())
+            .ok_or_else(|| Error::Config("missing required 's3_bucket' parameter".to_string()))?;
+
+        let opts = yggdryl::aws::AwsStorageValidationOptions {
+            s3_bucket,
+            s3_prefix: opt_str(params, "s3_prefix")
+                .unwrap_or("yggdryl-validation")
+                .to_string(),
+            s3_table_bucket: opt_str(params, "s3_table_bucket")
+                .or_else(|| opt_str(params, "table_bucket"))
+                .map(ToString::to_string),
+            multipart_payload_bytes: opt_usize(params, "multipart_payload_bytes")
+                .unwrap_or(10 * 1024 * 1024 + 321_000),
+            cleanup: opt_bool(params, "cleanup").unwrap_or(true),
+        };
+
+        let report = yggdryl::aws::validate_aws_storage(&ctx, &opts).await?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    async fn rpc_aws_s3tables(&self, params: &Value) -> Result<Value> {
+        let mut aws_cfg = self.current_config().aws;
+        aws_cfg.enabled = true;
+        if let Some(prof) = opt_str(params, "profile").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.profile = Some(prof.trim().to_string());
+        }
+        if let Some(reg) = opt_str(params, "region").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.region = reg.trim().to_string();
+        }
+        let ctx = Arc::new(yggdryl::aws::AwsContext::new(aws_cfg)?);
+        let client = yggdryl::aws::S3TablesClient::new(ctx);
+        let action = opt_str(params, "action")
+            .unwrap_or("list-buckets")
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "list-buckets" | "list_buckets" => {
+                let buckets = client.list_table_buckets(opt_str(params, "prefix")).await?;
+                Ok(json!({
+                    "region": client.effective_region(),
+                    "iceberg_rest_endpoint": client.iceberg_rest_endpoint(),
+                    "table_buckets": buckets,
+                }))
+            }
+            "create-bucket" | "create_bucket" => {
+                let name = required_str(params, "table_bucket")?;
+                let arn = client.create_table_bucket(name).await?;
+                Ok(json!({ "name": name, "table_bucket_arn": arn }))
+            }
+            "list-namespaces" | "list_namespaces" => {
+                let tb = required_str(params, "table_bucket")?;
+                let namespaces = client.list_namespaces(tb).await?;
+                Ok(json!({ "table_bucket_arn": tb, "namespaces": namespaces }))
+            }
+            "list-tables" | "list_tables" => {
+                let tb = required_str(params, "table_bucket")?;
+                let tables = client.list_tables(tb, opt_str(params, "namespace")).await?;
+                Ok(json!({ "table_bucket_arn": tb, "tables": tables }))
+            }
+            other => Err(Error::Config(format!(
+                "unknown aws.s3tables action '{other}' (expected list-buckets|create-bucket|list-namespaces|list-tables)"
+            ))),
+        }
     }
 
     fn rpc_hf_status(&self) -> Result<Value> {

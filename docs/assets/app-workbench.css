@@ -284,6 +284,70 @@ a:hover { text-decoration: underline; }
   background: currentColor;
 }
 
+/* Quick Install & Portal Action Bar */
+.quick-install-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 15px;
+  margin-bottom: 20px;
+  border-radius: 12px;
+  background: linear-gradient(90deg, rgba(16, 34, 56, 0.72), rgba(14, 21, 34, 0.92));
+  border: 1px solid var(--app-border-hi);
+}
+.quick-install-left {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+.install-os-toggle {
+  display: inline-flex;
+  background: #080d16;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  padding: 2px;
+  gap: 2px;
+}
+.install-os-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--app-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.install-os-btn:hover { color: var(--app-text); }
+.install-os-btn.active {
+  background: var(--app-pill-active);
+  color: var(--app-cyan-bright);
+}
+.quick-install-code {
+  font-family: var(--app-mono);
+  font-size: 12.5px;
+  color: #bae6fd;
+  background: #070b13;
+  border: 1px solid var(--app-border);
+  border-radius: 7px;
+  padding: 5px 10px;
+  overflow-x: auto;
+  white-space: nowrap;
+  max-width: 100%;
+}
+.quick-install-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Search & Supported Families Bar */
 .search-bar-row {
   display: grid;

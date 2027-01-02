@@ -254,12 +254,59 @@ impl Arn {
         )
     }
 
+    /// Builds an Amazon S3 Tables Table Bucket ARN: `arn:aws:s3tables:<region>:<account_id>:bucket/<table_bucket>`.
+    pub fn s3tables_bucket(
+        region: &str,
+        account_id: &str,
+        table_bucket_name: &str,
+    ) -> Result<Self> {
+        let clean = table_bucket_name.trim_matches('/');
+        Self::new(
+            "aws",
+            "s3tables",
+            region,
+            account_id,
+            format!("bucket/{clean}"),
+        )
+    }
+
+    /// Builds an Amazon S3 Tables Table ARN: `arn:aws:s3tables:<region>:<account_id>:bucket/<table_bucket>/table/<table_id>`.
+    pub fn s3tables_table(
+        region: &str,
+        account_id: &str,
+        table_bucket_name: &str,
+        table_id: &str,
+    ) -> Result<Self> {
+        let clean_b = table_bucket_name.trim_matches('/');
+        let clean_t = table_id.trim_matches('/');
+        Self::new(
+            "aws",
+            "s3tables",
+            region,
+            account_id,
+            format!("bucket/{clean_b}/table/{clean_t}"),
+        )
+    }
+
     /// Extracts `(bucket, key)` if this is an `s3` ARN.
     pub fn as_s3(&self) -> Option<(&str, &str)> {
         if self.service != "s3" {
             return None;
         }
         self.resource.split_once('/')
+    }
+
+    /// Extracts `(table_bucket_name, optional_table_id)` if this is an `s3tables` ARN.
+    pub fn as_s3tables(&self) -> Option<(&str, Option<&str>)> {
+        if self.service != "s3tables" {
+            return None;
+        }
+        let rest = self.resource.strip_prefix("bucket/")?;
+        if let Some((tb, tail)) = rest.split_once("/table/") {
+            Some((tb, Some(tail)))
+        } else {
+            Some((rest.trim_end_matches('/'), None))
+        }
     }
 
     /// Extracts the Bedrock model ID if this is a `bedrock` ARN.
@@ -296,6 +343,9 @@ impl Arn {
 
         if let Some((bucket, key)) = self.as_s3() {
             return Arl::s3_http(bucket, key, region, endpoint_override);
+        }
+        if self.service == "s3tables" {
+            return Arl::s3tables_arn_http(self, region, endpoint_override);
         }
         if let Some(model_id) = self.as_bedrock_model_id() {
             return Arl::bedrock_converse(region, model_id, endpoint_override);
@@ -597,6 +647,57 @@ impl Arl {
         }
     }
 
+    /// Builds a canonical `s3tables://<table_bucket>/<namespace>/<table_name>` ARL.
+    pub fn s3tables(table_bucket: &str, path_rest: &str) -> Self {
+        let path = crate::uri::normalize_slash_path(path_rest, true, false, true, false);
+        let inner = RawUri::new("s3tables", path)
+            .with_authority_value(Authority::new(table_bucket.trim(), None));
+        Self {
+            scheme: Scheme::S3Tables,
+            service: "s3tables".to_string(),
+            region: None,
+            inner,
+        }
+    }
+
+    /// Builds an `Arl` from a pre-encoded `RawUri`, preserving encoded `%2F` / `%3A` path tokens (e.g. S3 Tables ARNs).
+    pub fn from_raw_service(
+        raw: RawUri,
+        service: impl Into<String>,
+        region: Option<&str>,
+    ) -> Result<Self> {
+        let http = HttpUri::from_preencoded_raw(raw)?;
+        Ok(Self {
+            scheme: http.scheme_kind(),
+            service: service.into(),
+            region: region.map(ToString::to_string),
+            inner: http.as_raw().clone(),
+        })
+    }
+
+    /// Builds an HTTPS (or custom endpoint override) ARL for an Amazon S3 Tables `Arn`.
+    pub fn s3tables_arn_http(
+        arn: &Arn,
+        region: &str,
+        endpoint_override: Option<&str>,
+    ) -> Result<Self> {
+        let bucket_arn = if let Some((tb_name, _)) = arn.as_s3tables() {
+            Arn::s3tables_bucket(region, arn.account_id(), tb_name)?
+        } else {
+            arn.clone()
+        };
+        let encoded_bucket_arn = percent_encode_segment(&bucket_arn.to_string());
+        let base_http = if let Some(ep) = endpoint_override {
+            HttpUri::parse(ep)?
+        } else {
+            HttpUri::https(format!("s3tables.{region}.amazonaws.com"))?
+        };
+        let base_prefix = base_http.path().trim_end_matches('/');
+        let mut raw = base_http.as_raw().clone();
+        raw.path = format!("{base_prefix}/buckets/{encoded_bucket_arn}");
+        Self::from_raw_service(raw, "s3tables", Some(region))
+    }
+
     /// Builds an HTTPS (or custom endpoint override) ARL for an AWS S3 object.
     pub fn s3_http(
         bucket: &str,
@@ -675,7 +776,7 @@ impl Arl {
         })
     }
 
-    /// Parses an `s3://`, `s3a://`, `s3n://`, or `http(s)://*.amazonaws.com/...` AWS locator string.
+    /// Parses an `s3://`, `s3a://`, `s3n://`, `s3tables://`, or `http(s)://*.amazonaws.com/...` AWS locator string.
     pub fn parse(raw: &str) -> Result<Self> {
         let mut raw_uri = RawUri::parse(raw)?;
         let scheme = Scheme::parse(&raw_uri.scheme)?;
@@ -706,8 +807,33 @@ impl Arl {
                     inner: raw_uri,
                 })
             }
+            Scheme::S3Tables => {
+                raw_uri.scheme = "s3tables".to_string();
+                let has_bucket = raw_uri
+                    .authority
+                    .as_ref()
+                    .map(|a| !a.host.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_bucket {
+                    return Err(Error::Config(format!(
+                        "S3Tables ARL '{raw}' is missing a table bucket name"
+                    )));
+                }
+                if raw_uri.path.is_empty() {
+                    raw_uri.path = "/".to_string();
+                } else {
+                    raw_uri.path =
+                        crate::uri::normalize_slash_path(&raw_uri.path, true, false, true, false);
+                }
+                Ok(Self {
+                    scheme: Scheme::S3Tables,
+                    service: "s3tables".to_string(),
+                    region: None,
+                    inner: raw_uri,
+                })
+            }
             Scheme::Http | Scheme::Https => {
-                let http = HttpUri::try_from_raw(raw_uri)?;
+                let http = HttpUri::from_preencoded_raw(raw_uri)?;
                 let host = http.host().unwrap_or("");
                 let (service, region) = detect_aws_service_and_region(host);
                 Ok(Self {
@@ -718,7 +844,7 @@ impl Arl {
                 })
             }
             other => Err(Error::Config(format!(
-                "unsupported ARL scheme '{}' (expected s3/s3a/s3n or http/https)",
+                "unsupported ARL scheme '{}' (expected s3/s3a/s3n/s3tables or http/https)",
                 other.as_str()
             ))),
         }
@@ -726,7 +852,7 @@ impl Arl {
 
     // --- Getters & Setters ---
 
-    /// Returns the AWS signing service name (`s3`, `bedrock`, `sagemaker`, ...).
+    /// Returns the AWS signing service name (`s3`, `s3tables`, `bedrock`, `sagemaker`, ...).
     pub fn service(&self) -> &str {
         &self.service
     }
@@ -778,12 +904,17 @@ impl Arl {
         None
     }
 
-    /// Converts this `Arl` into its corresponding logical `Arn` (for S3, Bedrock, and SageMaker).
+    /// Converts this `Arl` into its corresponding logical `Arn` (for S3, S3 Tables, Bedrock, and SageMaker).
     pub fn to_arn(&self) -> Result<Arn> {
         if let Some((bucket, key)) = self.as_s3() {
             return Arn::s3("aws", bucket, &crate::uri::percent_decode(key)?);
         }
         let region = self.region.as_deref().unwrap_or("us-east-1");
+        if self.scheme == Scheme::S3Tables {
+            if let Some(tb) = self.host() {
+                return Arn::s3tables_bucket(region, "", tb);
+            }
+        }
         if self.service == "bedrock" {
             let segs = self.segments();
             if segs.len() >= 2 && segs[0] == "model" {
@@ -807,9 +938,9 @@ impl Arl {
         self
     }
 
-    /// Converts this ARL into an `HttpUri` when using HTTP/HTTPS transport.
+    /// Converts this ARL into an `HttpUri` when using HTTP/HTTPS transport (preserving pre-encoded `%2F` tokens).
     pub fn to_http_uri(&self) -> Result<HttpUri> {
-        HttpUri::try_from_raw(self.inner.clone())
+        HttpUri::from_preencoded_raw(self.inner.clone())
     }
 
     /// Extracts `(bucket, prefix_without_leading_slash)` for any S3 `Arl` (including bucket root `s3://my-bucket/`).
@@ -844,18 +975,41 @@ impl Arl {
         None
     }
 
-    /// Resolves `s3://` locators into callable HTTPS (or custom endpoint) URLs using `AwsConfig`,
-    /// preserving any query parameters (`?list-type=2&prefix=...`) for SigV4 canonical signing.
+    /// Resolves `s3://` and `s3tables://` locators into callable HTTPS (or custom endpoint) URLs using `AwsConfig`,
+    /// honoring discovered `x-amz-bucket-region` mappings and preserving query parameters for SigV4 canonical signing.
     pub fn resolve_http(&self, config: &AwsConfig) -> Result<Self> {
         if self.scheme == Scheme::S3 {
             if let Some(bucket) = self.host() {
                 let key = percent_decode(self.inner.path.trim_start_matches('/'))?;
                 let ep = config.endpoint_for(&AwsService::S3);
-                let mut resolved = Self::s3_http(bucket, &key, &config.region, ep)?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let effective_reg = if ep.is_none() {
+                    crate::aws::s3::cached_s3_bucket_region(bucket)
+                        .unwrap_or_else(|| config.region.clone())
+                } else {
+                    config.region.clone()
+                };
+                #[cfg(target_arch = "wasm32")]
+                let effective_reg = config.region.clone();
+
+                let mut resolved = Self::s3_http(bucket, &key, &effective_reg, ep)?;
                 resolved.inner.query = self.inner.query.clone();
                 resolved.inner.fragment = self.inner.fragment.clone();
                 return Ok(resolved);
             }
+        } else if self.scheme == Scheme::S3Tables {
+            let ep = config.endpoint_for(&AwsService::S3Tables);
+            let base = if let Some(custom) = ep {
+                HttpUri::parse(custom)?
+            } else {
+                HttpUri::https(format!("s3tables.{}.amazonaws.com", config.region))?
+            };
+            let mut raw = base.as_raw().clone();
+            raw.path = "/buckets".to_string();
+            if let Some(tb) = self.host() {
+                raw.query.push(("prefix".to_string(), tb.to_string()));
+            }
+            return Self::from_raw_service(raw, "s3tables", Some(&config.region));
         }
         Ok(self.clone())
     }
@@ -969,9 +1123,12 @@ impl BaseURI for Arl {
     }
 
     fn set_scheme(&mut self, scheme: Scheme) -> Result<()> {
-        if !matches!(scheme, Scheme::S3 | Scheme::Http | Scheme::Https) {
+        if !matches!(
+            scheme,
+            Scheme::S3 | Scheme::S3Tables | Scheme::Http | Scheme::Https
+        ) {
             return Err(Error::Config(format!(
-                "ARL only supports s3/s3a/s3n/http/https schemes, not '{}'",
+                "ARL only supports s3/s3a/s3n/s3tables/http/https schemes, not '{}'",
                 scheme.as_str()
             )));
         }
@@ -1026,14 +1183,24 @@ impl BaseURI for Arl {
         if !ctx.is_ready() && ctx.config().endpoint_for(&AwsService::S3).is_none() {
             return Ok(false);
         }
+        if let Some((bucket, key)) = self.s3_bucket_and_prefix() {
+            if key.is_empty() {
+                return crate::aws::s3::s3_create_bucket_if_missing(&ctx, &bucket, self.region())
+                    .await;
+            }
+        }
         if self.exists().await.unwrap_or(false) {
             return Ok(false);
         }
-        match self
-            .signed_request_with_context(reqwest::Method::PUT, &[], &ctx)
-            .await
+        match crate::aws::s3::s3_write_bytes_optimized(
+            &ctx,
+            self,
+            &[],
+            &crate::aws::s3::S3TransferConfig::default(),
+        )
+        .await
         {
-            Ok(resp) => Ok(resp.status().is_success()),
+            Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
     }
@@ -1048,22 +1215,12 @@ impl BaseURI for Arl {
     #[cfg(not(target_arch = "wasm32"))]
     async fn read_bytes(&self) -> Result<Vec<u8>> {
         let ctx = global_aws_context();
-        let resp = self
-            .signed_request_with_context(reqwest::Method::GET, &[], &ctx)
-            .await?;
-        if resp.status().as_u16() == 404 {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("AWS resource not found: {self}"),
-            )));
-        }
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "AWS HTTP {} reading {self}",
-                resp.status()
-            )));
-        }
-        Ok(resp.bytes().await?.to_vec())
+        crate::aws::s3::s3_read_bytes_optimized(
+            &ctx,
+            self,
+            &crate::aws::s3::S3TransferConfig::default(),
+        )
+        .await
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1079,22 +1236,21 @@ impl BaseURI for Arl {
         config: &crate::uri::StreamBatchConfig,
     ) -> Result<crate::uri::ByteStream> {
         let ctx = global_aws_context();
-        let resp = self
-            .signed_request_with_context(reqwest::Method::GET, &[], &ctx)
-            .await?;
-        if resp.status().as_u16() == 404 {
+        let resp = crate::aws::s3::execute_aws_arl_request(
+            &ctx,
+            self,
+            crate::http::HttpMethod::Get,
+            bytes::Bytes::new(),
+            &[],
+        )
+        .await?;
+        if resp.status.as_u16() == 404 {
             return Err(Error::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("AWS resource not found: {self}"),
             )));
         }
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "AWS HTTP {} streaming {self}",
-                resp.status()
-            )));
-        }
-        Ok(crate::uri::rebatch_stream(resp.bytes_stream(), config))
+        Ok(resp.ensure_success()?.into_byte_stream(config))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1110,15 +1266,13 @@ impl BaseURI for Arl {
     #[cfg(not(target_arch = "wasm32"))]
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
         let ctx = global_aws_context();
-        let resp = self
-            .signed_request_with_context(reqwest::Method::PUT, data, &ctx)
-            .await?;
-        if !resp.status().is_success() {
-            return Err(Error::Network(format!(
-                "AWS HTTP {} writing {self}",
-                resp.status()
-            )));
-        }
+        crate::aws::s3::s3_write_bytes_optimized(
+            &ctx,
+            self,
+            data,
+            &crate::aws::s3::S3TransferConfig::default(),
+        )
+        .await?;
         Ok(())
     }
 
@@ -1136,11 +1290,16 @@ impl BaseURI for Arl {
             return Ok(false);
         }
         if !self.has_trailing_slash() {
-            if let Ok(resp) = self
-                .signed_request_with_context(reqwest::Method::HEAD, &[], &ctx)
-                .await
+            if let Ok(resp) = crate::aws::s3::execute_aws_arl_request(
+                &ctx,
+                self,
+                crate::http::HttpMethod::Head,
+                bytes::Bytes::new(),
+                &[],
+            )
+            .await
             {
-                if resp.status().is_success() {
+                if resp.is_success() {
                     return Ok(true);
                 }
             }
@@ -1361,11 +1520,16 @@ impl BaseURI for Arl {
         if !ctx.is_ready() && ctx.config().endpoint_for(&AwsService::S3).is_none() {
             return Ok(false);
         }
-        match self
-            .signed_request_with_context(reqwest::Method::DELETE, &[], &ctx)
-            .await
+        match crate::aws::s3::execute_aws_arl_request(
+            &ctx,
+            self,
+            crate::http::HttpMethod::Delete,
+            bytes::Bytes::new(),
+            &[],
+        )
+        .await
         {
-            Ok(resp) => Ok(resp.status().is_success()),
+            Ok(resp) => Ok(resp.is_success()),
             Err(_) => Ok(false),
         }
     }
@@ -1432,19 +1596,24 @@ async fn s3_list_objects_v2_page(
         list_arl = list_arl.with_query("max-keys", mk.to_string());
     }
 
-    let resp = list_arl
-        .signed_request_with_context(reqwest::Method::GET, &[], ctx)
-        .await?;
-    if resp.status().as_u16() == 404 {
+    let resp = crate::aws::s3::execute_aws_arl_request(
+        ctx,
+        &list_arl,
+        crate::http::HttpMethod::Get,
+        bytes::Bytes::new(),
+        &[],
+    )
+    .await?;
+    if resp.status.as_u16() == 404 {
         return Ok(S3ListV2Page::default());
     }
-    if !resp.status().is_success() {
+    if !resp.is_success() {
         return Err(Error::Network(format!(
             "S3 ListObjectsV2 HTTP {} on bucket '{bucket}' (prefix='{prefix}')",
-            resp.status()
+            resp.status
         )));
     }
-    let xml = resp.text().await?;
+    let xml = resp.text()?;
     Ok(parse_s3_list_objects_v2_xml(&xml))
 }
 
@@ -1550,14 +1719,16 @@ pub enum Ari {
 }
 
 impl Ari {
-    /// Parses any AWS identifier (`arn:...`, `s3://`, `s3a://`, `s3n://`, or AWS HTTP endpoint).
+    /// Parses any AWS identifier (`arn:...`, `s3://`, `s3a://`, `s3n://`, `s3tables://`, or AWS HTTP endpoint).
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         match Scheme::detect(trimmed)? {
             Scheme::Arn => Ok(Self::Arn(Arn::parse(trimmed)?)),
-            Scheme::S3 | Scheme::Http | Scheme::Https => Ok(Self::Arl(Arl::parse(trimmed)?)),
+            Scheme::S3 | Scheme::S3Tables | Scheme::Http | Scheme::Https => {
+                Ok(Self::Arl(Arl::parse(trimmed)?))
+            }
             other => Err(Error::Config(format!(
-                "unsupported ARI scheme '{}' (expected arn:, s3/s3a/s3n://, or AWS http/https)",
+                "unsupported ARI scheme '{}' (expected arn:, s3/s3a/s3n/s3tables://, or AWS http/https)",
                 other.as_str()
             ))),
         }
@@ -1797,6 +1968,26 @@ impl<'de> Deserialize<'de> for Ari {
 fn detect_aws_service_and_region(host: &str) -> (String, Option<String>) {
     let lower = host.to_ascii_lowercase();
     let parts: Vec<&str> = lower.split('.').collect();
+    if lower.starts_with("s3tables.") || lower.contains(".s3tables.") {
+        if let Some(pos) = parts.iter().position(|p| *p == "s3tables") {
+            let region = parts
+                .get(pos + 1)
+                .filter(|s| **s != "amazonaws")
+                .map(|s| (*s).to_string());
+            return ("s3tables".to_string(), region);
+        }
+        return ("s3tables".to_string(), None);
+    }
+    if lower.starts_with("sts.") || lower.contains(".sts.") {
+        if let Some(pos) = parts.iter().position(|p| *p == "sts") {
+            let region = parts
+                .get(pos + 1)
+                .filter(|s| **s != "amazonaws")
+                .map(|s| (*s).to_string());
+            return ("sts".to_string(), region);
+        }
+        return ("sts".to_string(), None);
+    }
     if lower.contains("bedrock") {
         let region = parts.get(1).map(|s| (*s).to_string());
         return ("bedrock".to_string(), region);
@@ -1808,9 +1999,12 @@ fn detect_aws_service_and_region(host: &str) -> (String, Option<String>) {
             .map(|s| (*s).to_string());
         return ("sagemaker".to_string(), region);
     }
-    if lower.contains(".s3.") {
+    if lower.contains(".s3.") || lower.starts_with("s3.") {
         if let Some(pos) = parts.iter().position(|p| *p == "s3") {
-            let region = parts.get(pos + 1).map(|s| (*s).to_string());
+            let region = parts
+                .get(pos + 1)
+                .filter(|s| **s != "amazonaws")
+                .map(|s| (*s).to_string());
             return ("s3".to_string(), region);
         }
     }

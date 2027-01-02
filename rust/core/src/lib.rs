@@ -19,6 +19,7 @@ pub mod error;
 pub mod expr;
 pub mod hardware;
 pub mod hf;
+pub mod http;
 pub mod iceberg;
 pub mod llm;
 pub mod mcp;
