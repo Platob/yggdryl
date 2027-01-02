@@ -21,15 +21,17 @@ pub use ast::{
     ARROW_FIELD_SOURCE_EXPR_META_KEY, ARROW_STATS_BATCH_COUNT_META_KEY,
     ARROW_STATS_PRUNED_FILES_META_KEY, ARROW_STATS_PRUNED_ROWS_META_KEY,
     ARROW_STATS_ROW_COUNT_META_KEY, ARROW_STATS_SCANNED_FILES_META_KEY, BaseExpression, BinaryOp,
-    Expression, FilterExpr, GroupExpr, LimitExpr, LiteralValue, ProjectExpr, PruningVerdict,
-    SelectExpr, SortExpr, SortOrder, UnaryOp, ViewExpr,
+    Expression, FilterExpr, GroupExpr, JoinExpr, JoinKind, LimitExpr, LiteralValue, MergeIntoExpr,
+    MergeMatchedAction, MergeNotMatchedAction, MergeSource, MergeWhenMatched, MergeWhenNotMatched,
+    ProjectExpr, PruningVerdict, SelectExpr, SortExpr, SortOrder, SqlDmlOutcome, UnaryOp, ViewExpr,
+    WriteIntoExpr, extract_merge_equi_join_keys,
 };
 pub use eval::{
-    StreamStatsCollector, cast_array_flexible, cast_array_flexible_with_field,
-    evaluate_boolean_mask, evaluate_scalar, execute_expression_stream,
-    execute_expression_stream_with_meta, extract_literal_at, filter_record_batch,
-    parse_sql_target_datatype, slice_stream_limit_offset, sort_record_batch,
-    sort_record_batch_with_limit, wrap_stream_with_stats,
+    StreamStatsCollector, apply_merge_into_batches, apply_write_into_batches, cast_array_flexible,
+    cast_array_flexible_with_field, evaluate_boolean_mask, evaluate_scalar,
+    execute_expression_stream, execute_expression_stream_with_meta, execute_uri_sql,
+    extract_literal_at, filter_record_batch, parse_sql_target_datatype, slice_stream_limit_offset,
+    sort_record_batch, sort_record_batch_with_limit, wrap_stream_with_stats,
 };
 pub use optimizer::{
     IcebergPushdownPlan, column_names_match_or_ts_alias, compare_literals,

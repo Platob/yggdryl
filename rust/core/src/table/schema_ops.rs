@@ -829,17 +829,205 @@ impl SerializedArrowField {
     }
 }
 
-/// Serializes an Apache Arrow `Schema` (including all `Schema` and `Field` metadata maps) to JSON bytes.
+fn metadata_map_approx_bytes<'a, I>(map: I) -> usize
+where
+    I: IntoIterator<Item = (&'a String, &'a String)>,
+{
+    map.into_iter().map(|(k, v)| k.len() + v.len() + 8).sum()
+}
+
+fn field_total_metadata_bytes(field: &Field) -> usize {
+    let mut total = metadata_map_approx_bytes(field.metadata());
+    match field.data_type() {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            total += field_total_metadata_bytes(item.as_ref());
+        }
+        DataType::Struct(sub_fields) => {
+            for sf in sub_fields {
+                total += field_total_metadata_bytes(sf.as_ref());
+            }
+        }
+        _ => {}
+    }
+    total
+}
+
+fn count_non_empty_field_metadata(field: &Field) -> usize {
+    let mut count = usize::from(!field.metadata().is_empty());
+    match field.data_type() {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            count += count_non_empty_field_metadata(item.as_ref());
+        }
+        DataType::Struct(sub_fields) => {
+            for sf in sub_fields {
+                count += count_non_empty_field_metadata(sf.as_ref());
+            }
+        }
+        _ => {}
+    }
+    count
+}
+
+fn compact_field_metadata_recursive(field: &Field, per_field_budget: usize) -> Field {
+    let new_dt = match field.data_type() {
+        DataType::List(item) => DataType::List(Arc::new(compact_field_metadata_recursive(
+            item.as_ref(),
+            per_field_budget,
+        ))),
+        DataType::LargeList(item) => DataType::LargeList(Arc::new(
+            compact_field_metadata_recursive(item.as_ref(), per_field_budget),
+        )),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(
+            Arc::new(compact_field_metadata_recursive(
+                item.as_ref(),
+                per_field_budget,
+            )),
+            *size,
+        ),
+        DataType::Struct(sub_fields) => {
+            let mapped: Vec<Field> = sub_fields
+                .iter()
+                .map(|sf| compact_field_metadata_recursive(sf.as_ref(), per_field_budget))
+                .collect();
+            DataType::Struct(mapped.into())
+        }
+        other => other.clone(),
+    };
+    let new_meta = if field.metadata().is_empty() {
+        HashMap::new()
+    } else {
+        crate::http::compact_arrow_metadata_map(field.metadata(), per_field_budget)
+    };
+    Field::new(field.name(), new_dt, field.is_nullable()).with_metadata(new_meta)
+}
+
+/// Computes the total approximate serialized byte footprint of `Schema::metadata()` plus all
+/// nested `Field::metadata()` maps on `schema`.
+pub fn schema_total_metadata_bytes(schema: &Schema) -> usize {
+    let mut total = metadata_map_approx_bytes(schema.metadata());
+    for f in schema.fields() {
+        total += field_total_metadata_bytes(f.as_ref());
+    }
+    total
+}
+
+/// Compacts `Schema::metadata()` and every `Field::metadata()` (recursively) so total metadata
+/// fits strictly below `max_bytes` (preserving essential Arrow extension & Yggdryl keys).
+pub fn compact_schema_metadata_with_budget(schema: &Schema, max_bytes: usize) -> Schema {
+    let total_meta = schema_total_metadata_bytes(schema);
+    if total_meta == 0 {
+        return schema.clone();
+    }
+
+    let field_def_overhead = schema
+        .fields()
+        .len()
+        .saturating_mul(96)
+        .saturating_add(256);
+    let meta_budget = max_bytes
+        .saturating_sub(field_def_overhead)
+        .max(1024)
+        .min(max_bytes);
+
+    if total_meta <= meta_budget {
+        return schema.clone();
+    }
+
+    let non_empty_fields: usize = schema
+        .fields()
+        .iter()
+        .map(|f| count_non_empty_field_metadata(f.as_ref()))
+        .sum();
+
+    let compacted_fields: Vec<Field> =
+        if let Some(raw_share) = ( {
+            let raw_smeta = metadata_map_approx_bytes(schema.metadata());
+            let schema_reserve = raw_smeta.min(meta_budget / 2);
+            meta_budget.saturating_sub(schema_reserve)
+        } )
+        .checked_div(non_empty_fields)
+        {
+            let per_field_cap = raw_share.max(128);
+            schema
+                .fields()
+                .iter()
+                .map(|f| compact_field_metadata_recursive(f.as_ref(), per_field_cap))
+                .collect()
+        } else {
+            schema.fields().iter().map(|f| f.as_ref().clone()).collect()
+        };
+
+    let used_by_fields: usize = compacted_fields
+        .iter()
+        .map(field_total_metadata_bytes)
+        .sum();
+    let remaining_for_schema = meta_budget.saturating_sub(used_by_fields);
+    let compacted_smeta = if schema.metadata().is_empty() {
+        HashMap::new()
+    } else {
+        crate::http::compact_arrow_metadata_map(schema.metadata(), remaining_for_schema)
+    };
+
+    Schema::new_with_metadata(compacted_fields, compacted_smeta)
+}
+
+/// Enforces `< 65 KB` ([`crate::http::MAX_METADATA_BYTES`] = `65_000`) compaction across
+/// `Schema::metadata()` and all `Field::metadata()` maps before writing Parquet, Arrow IPC,
+/// Avro, Excel, or `_arrow_schema.json` sidecars.
+pub fn compact_schema_metadata_65kb(schema: &Schema) -> Schema {
+    compact_schema_metadata_with_budget(schema, crate::http::MAX_METADATA_BYTES)
+}
+
+/// Zero-copy `RecordBatch` wrapper replacing an oversized `Schema` with [`compact_schema_metadata_65kb`].
+pub fn compact_batch_schema_metadata_65kb(
+    batch: &RecordBatch,
+    compacted_schema: &Arc<Schema>,
+) -> Result<RecordBatch> {
+    if batch.schema().as_ref() == compacted_schema.as_ref() {
+        return Ok(batch.clone());
+    }
+    let mut opts = RecordBatchOptions::new();
+    opts = opts.with_row_count(Some(batch.num_rows()));
+    RecordBatch::try_new_with_options(
+        Arc::clone(compacted_schema),
+        batch.columns().to_vec(),
+        &opts,
+    )
+    .map_err(|e| Error::Cache(format!("compact_batch_schema_metadata_65kb failed: {e}")))
+}
+
+/// Serializes an Apache Arrow `Schema` (compacted to `< 65 KB` via [`compact_schema_metadata_65kb`])
+/// to JSON bytes.
 pub fn serialize_arrow_schema_json(schema: &Schema) -> Result<Vec<u8>> {
+    let max_bytes = crate::http::MAX_METADATA_BYTES;
+    let compacted = compact_schema_metadata_with_budget(schema, max_bytes);
     let ser = SerializedArrowSchema {
-        metadata: schema.metadata().clone().into(),
-        fields: schema
+        metadata: compacted.metadata().clone().into(),
+        fields: compacted
             .fields()
             .iter()
             .map(|f| SerializedArrowField::from_arrow(f))
             .collect(),
     };
-    Ok(serde_json::to_vec_pretty(&ser)?)
+    let pretty = serde_json::to_vec_pretty(&ser)?;
+    if pretty.len() <= max_bytes {
+        return Ok(pretty);
+    }
+    let compact_vec = serde_json::to_vec(&ser)?;
+    if compact_vec.len() <= max_bytes {
+        return Ok(compact_vec);
+    }
+    // Second-pass budget tightening when JSON escaping expanded string lengths
+    let tighter = compact_schema_metadata_with_budget(schema, max_bytes / 2);
+    let ser_tight = SerializedArrowSchema {
+        metadata: tighter.metadata().clone().into(),
+        fields: tighter
+            .fields()
+            .iter()
+            .map(|f| SerializedArrowField::from_arrow(f))
+            .collect(),
+    };
+    Ok(serde_json::to_vec(&ser_tight)?)
 }
 
 /// Deserializes an Apache Arrow `Schema` (including all `Schema` and `Field` metadata maps) from JSON bytes.

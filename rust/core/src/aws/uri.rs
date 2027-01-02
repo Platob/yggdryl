@@ -559,6 +559,15 @@ impl BaseURI for Arn {
             "HTTP transport requires native runtime or Node fetch bridge".to_string(),
         ))
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn headers(&self) -> Result<crate::http::Headers> {
+        let ctx = global_aws_context();
+        let cfg = ctx.config();
+        let svc = AwsService::from_name(&self.service);
+        let arl = self.to_arl(&cfg.region, cfg.endpoint_for(&svc))?;
+        arl.headers().await
+    }
 }
 
 #[async_trait]
@@ -619,6 +628,40 @@ impl<'de> Deserialize<'de> for Arn {
     {
         let s = String::deserialize(deserializer)?;
         Arn::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Connection & authentication overrides extracted from an [`Arl`]'s authority `userinfo`
+/// (`s3://profile@bucket/key` or `s3://AKIA...:SECRET@bucket/key`) and query parameters
+/// (`?region=eu-central-2&profile=yggdryl-key&endpoint=http://127.0.0.1:9000&role_arn=...&path_style=true`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AwsUriOverrides {
+    /// Named AWS profile (`~/.aws/credentials` or `~/.aws/config`, including SSO profiles).
+    pub profile: Option<String>,
+    /// Target AWS region override (e.g. `"eu-central-2"`).
+    pub region: Option<String>,
+    /// Custom service endpoint URL override (e.g. `"http://127.0.0.1:9000"`).
+    pub endpoint: Option<String>,
+    /// IAM Role ARN to assume via STS `AssumeRole`.
+    pub role_arn: Option<String>,
+    /// Explicit AWS Access Key ID from `AKIA...:SECRET@` userinfo or `?access_key_id=...`.
+    pub access_key_id: Option<String>,
+    /// Explicit AWS Secret Access Key from `AKIA...:SECRET@` userinfo or `?secret_access_key=...`.
+    pub secret_access_key: Option<String>,
+    /// Explicit path-style addressing flag (`?path_style=true`).
+    pub force_path_style: Option<bool>,
+}
+
+impl AwsUriOverrides {
+    /// Returns `true` when no authority or query overrides were specified on the URI.
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.region.is_none()
+            && self.endpoint.is_none()
+            && self.role_arn.is_none()
+            && self.access_key_id.is_none()
+            && self.secret_access_key.is_none()
+            && self.force_path_style.is_none()
     }
 }
 
@@ -705,9 +748,36 @@ impl Arl {
         region: &str,
         endpoint_override: Option<&str>,
     ) -> Result<Self> {
+        Self::s3_http_with_style(bucket, key, region, endpoint_override, false)
+    }
+
+    /// Builds an HTTPS (or custom endpoint override) ARL for an AWS S3 object, supporting optional path-style addressing.
+    pub fn s3_http_with_style(
+        bucket: &str,
+        key: &str,
+        region: &str,
+        endpoint_override: Option<&str>,
+        force_path_style: bool,
+    ) -> Result<Self> {
         let clean_key = key.trim_start_matches('/');
         let http = if let Some(ep) = endpoint_override {
             HttpUri::parse(ep)?.join_path(bucket).join_path(clean_key)
+        } else if force_path_style {
+            let host = format!("s3.{region}.amazonaws.com");
+            let encoded_tail = clean_key
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(percent_encode_segment)
+                .collect::<Vec<_>>()
+                .join("/");
+            let encoded_path = if encoded_tail.is_empty() {
+                format!("/{}", percent_encode_segment(bucket))
+            } else {
+                format!("/{}/{encoded_tail}", percent_encode_segment(bucket))
+            };
+            HttpUri::try_from_raw(
+                RawUri::new("https", encoded_path).with_authority_value(Authority::new(host, None)),
+            )?
         } else {
             let host = format!("{bucket}.s3.{region}.amazonaws.com");
             let encoded_path = format!(
@@ -909,7 +979,10 @@ impl Arl {
         if let Some((bucket, key)) = self.as_s3() {
             return Arn::s3("aws", bucket, &crate::uri::percent_decode(key)?);
         }
-        let region = self.region.as_deref().unwrap_or("us-east-1");
+        let region = self
+            .region
+            .as_deref()
+            .unwrap_or(crate::aws::DEFAULT_AWS_REGION);
         if self.scheme == Scheme::S3Tables {
             if let Some(tb) = self.host() {
                 return Arn::s3tables_bucket(region, "", tb);
@@ -930,6 +1003,86 @@ impl Arl {
         Err(Error::Unsupported(format!(
             "cannot derive ARN from ARL '{self}'"
         )))
+    }
+
+    /// Extracts connection & credential properties from authority `userinfo` (`s3://my-profile@bucket/key`
+    /// or `s3://AKIA...:SECRET@bucket/key`) and Yggdryl query parameters (`?region=...&profile=...&endpoint=...&role_arn=...&path_style=true`),
+    /// returning `(cleaned_arl, overrides)` where `cleaned_arl` strips `userinfo` and Yggdryl connection
+    /// query args while preserving real AWS wire query parameters (`versionId`, `partNumber`, `uploadId`, `list-type`, `prefix`, ...).
+    pub fn extract_aws_overrides(&self) -> (Self, AwsUriOverrides) {
+        let mut cleaned = self.clone();
+        let mut overrides = AwsUriOverrides::default();
+
+        if let Some(ref mut auth) = cleaned.inner.authority {
+            if let Some(raw_userinfo) = auth.userinfo.take() {
+                let trimmed = raw_userinfo.trim();
+                if !trimmed.is_empty() {
+                    if let Some((ak, sk)) = trimmed.split_once(':') {
+                        let ak_t = ak.trim();
+                        let sk_t = sk.trim();
+                        if !ak_t.is_empty() && !sk_t.is_empty() {
+                            overrides.access_key_id = Some(ak_t.to_string());
+                            overrides.secret_access_key = Some(sk_t.to_string());
+                        }
+                    } else {
+                        overrides.profile = Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+
+        if !cleaned.inner.query.is_empty() {
+            let mut kept_query = Vec::with_capacity(cleaned.inner.query.len());
+            for (k, v) in cleaned.inner.query.drain(..) {
+                let kl = k.trim().to_ascii_lowercase();
+                let vt = v.trim();
+                match kl.as_str() {
+                    "region" | "aws_region" => {
+                        if !vt.is_empty() {
+                            overrides.region = Some(vt.to_string());
+                            cleaned.region = Some(vt.to_string());
+                        }
+                    }
+                    "profile" | "aws_profile" => {
+                        if !vt.is_empty() {
+                            overrides.profile = Some(vt.to_string());
+                        }
+                    }
+                    "endpoint" | "endpoint_url" | "aws_endpoint" => {
+                        if !vt.is_empty() {
+                            overrides.endpoint = Some(vt.to_string());
+                        }
+                    }
+                    "role_arn" | "aws_role_arn" => {
+                        if !vt.is_empty() {
+                            overrides.role_arn = Some(vt.to_string());
+                        }
+                    }
+                    "access_key_id" | "aws_access_key_id" => {
+                        if !vt.is_empty() {
+                            overrides.access_key_id = Some(vt.to_string());
+                        }
+                    }
+                    "secret_access_key" | "aws_secret_access_key" => {
+                        if !vt.is_empty() {
+                            overrides.secret_access_key = Some(vt.to_string());
+                        }
+                    }
+                    "path_style" | "force_path_style" | "s3_force_path_style" => {
+                        let vl = vt.to_ascii_lowercase();
+                        if matches!(vl.as_str(), "1" | "true" | "yes") {
+                            overrides.force_path_style = Some(true);
+                        } else if matches!(vl.as_str(), "0" | "false" | "no") {
+                            overrides.force_path_style = Some(false);
+                        }
+                    }
+                    _ => kept_query.push((k, v)),
+                }
+            }
+            cleaned.inner.query = kept_query;
+        }
+
+        (cleaned, overrides)
     }
 
     /// Appends a query parameter `(key, value)` (infallible convenience builder).
@@ -958,7 +1111,7 @@ impl Arl {
                     return Some((bucket.to_string(), raw));
                 }
             }
-            // Path-style S3 endpoint (`http://127.0.0.1:9000/<bucket>/<key>`)
+            // Path-style S3 endpoint (`http://127.0.0.1:9000/<bucket>/<key>` or `https://s3.<region>.amazonaws.com/<bucket>/<key>`)
             let trimmed = self.inner.path.trim_start_matches('/');
             if !trimmed.is_empty() {
                 let (b, rest) = match trimmed.split_once('/') {
@@ -976,42 +1129,65 @@ impl Arl {
     }
 
     /// Resolves `s3://` and `s3tables://` locators into callable HTTPS (or custom endpoint) URLs using `AwsConfig`,
-    /// honoring discovered `x-amz-bucket-region` mappings and preserving query parameters for SigV4 canonical signing.
+    /// stripping authority/query connection overrides, honoring discovered `x-amz-bucket-region` mappings,
+    /// and preserving real AWS wire query parameters for SigV4 canonical signing.
     pub fn resolve_http(&self, config: &AwsConfig) -> Result<Self> {
-        if self.scheme == Scheme::S3 {
-            if let Some(bucket) = self.host() {
-                let key = percent_decode(self.inner.path.trim_start_matches('/'))?;
-                let ep = config.endpoint_for(&AwsService::S3);
+        let (clean, overrides) = self.extract_aws_overrides();
+        let target_region = overrides
+            .region
+            .as_deref()
+            .or_else(|| clean.region())
+            .unwrap_or(&config.region);
+        let force_path_style = overrides
+            .force_path_style
+            .unwrap_or(config.s3_force_path_style);
+
+        if clean.scheme == Scheme::S3 {
+            if let Some(bucket) = clean.host() {
+                let key = percent_decode(clean.inner.path.trim_start_matches('/'))?;
+                let ep = overrides
+                    .endpoint
+                    .as_deref()
+                    .or_else(|| config.endpoint_for(&AwsService::S3));
                 #[cfg(not(target_arch = "wasm32"))]
-                let effective_reg = if ep.is_none() {
+                let effective_reg = if ep.is_none() && overrides.region.is_none() {
                     crate::aws::s3::cached_s3_bucket_region(bucket)
-                        .unwrap_or_else(|| config.region.clone())
+                        .unwrap_or_else(|| target_region.to_string())
                 } else {
-                    config.region.clone()
+                    target_region.to_string()
                 };
                 #[cfg(target_arch = "wasm32")]
-                let effective_reg = config.region.clone();
+                let effective_reg = target_region.to_string();
 
-                let mut resolved = Self::s3_http(bucket, &key, &effective_reg, ep)?;
-                resolved.inner.query = self.inner.query.clone();
-                resolved.inner.fragment = self.inner.fragment.clone();
+                let mut resolved = Self::s3_http_with_style(
+                    bucket,
+                    &key,
+                    &effective_reg,
+                    ep,
+                    force_path_style,
+                )?;
+                resolved.inner.query = clean.inner.query.clone();
+                resolved.inner.fragment = clean.inner.fragment.clone();
                 return Ok(resolved);
             }
-        } else if self.scheme == Scheme::S3Tables {
-            let ep = config.endpoint_for(&AwsService::S3Tables);
+        } else if clean.scheme == Scheme::S3Tables {
+            let ep = overrides
+                .endpoint
+                .as_deref()
+                .or_else(|| config.endpoint_for(&AwsService::S3Tables));
             let base = if let Some(custom) = ep {
                 HttpUri::parse(custom)?
             } else {
-                HttpUri::https(format!("s3tables.{}.amazonaws.com", config.region))?
+                HttpUri::https(format!("s3tables.{target_region}.amazonaws.com"))?
             };
             let mut raw = base.as_raw().clone();
             raw.path = "/buckets".to_string();
-            if let Some(tb) = self.host() {
+            if let Some(tb) = clean.host() {
                 raw.query.push(("prefix".to_string(), tb.to_string()));
             }
-            return Self::from_raw_service(raw, "s3tables", Some(&config.region));
+            return Self::from_raw_service(raw, "s3tables", Some(target_region));
         }
-        Ok(self.clone())
+        Ok(clean)
     }
 
     /// Executes a SigV4-signed HTTP request against this ARL using the centralized TTL-cached `AwsContext`.
@@ -1179,22 +1355,30 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn create(&self) -> Result<bool> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
         if !ctx.is_ready() && ctx.config().endpoint_for(&AwsService::S3).is_none() {
             return Ok(false);
         }
-        if let Some((bucket, key)) = self.s3_bucket_and_prefix() {
+        if let Some((bucket, key)) = clean_arl.s3_bucket_and_prefix() {
             if key.is_empty() {
-                return crate::aws::s3::s3_create_bucket_if_missing(&ctx, &bucket, self.region())
-                    .await;
+                return crate::aws::s3::s3_create_bucket_if_missing(
+                    &ctx,
+                    &bucket,
+                    clean_arl.region(),
+                )
+                .await;
             }
         }
-        if self.exists().await.unwrap_or(false) {
+        if clean_arl.exists().await.unwrap_or(false) && overrides.is_empty() {
+            return Ok(false);
+        }
+        if !overrides.is_empty() && self.exists().await.unwrap_or(false) {
             return Ok(false);
         }
         match crate::aws::s3::s3_write_bytes_optimized(
             &ctx,
-            self,
+            &clean_arl,
             &[],
             &crate::aws::s3::S3TransferConfig::default(),
         )
@@ -1214,10 +1398,11 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn read_bytes(&self) -> Result<Vec<u8>> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
         crate::aws::s3::s3_read_bytes_optimized(
             &ctx,
-            self,
+            &clean_arl,
             &crate::aws::s3::S3TransferConfig::default(),
         )
         .await
@@ -1235,22 +1420,23 @@ impl BaseURI for Arl {
         &self,
         config: &crate::uri::StreamBatchConfig,
     ) -> Result<crate::uri::ByteStream> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
         let resp = crate::aws::s3::execute_aws_arl_request(
             &ctx,
-            self,
+            &clean_arl,
             crate::http::HttpMethod::Get,
             bytes::Bytes::new(),
             &[],
         )
         .await?;
-        if resp.status.as_u16() == 404 {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("AWS resource not found: {self}"),
-            )));
+        if !resp.is_success() {
+            return Err(
+                crate::aws::error::AwsApiError::from_http_response(clean_arl.service(), &resp)
+                    .to_error(),
+            );
         }
-        Ok(resp.ensure_success()?.into_byte_stream(config))
+        Ok(resp.into_byte_stream(config))
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -1265,10 +1451,11 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn write_bytes(&self, data: &[u8]) -> Result<()> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
         crate::aws::s3::s3_write_bytes_optimized(
             &ctx,
-            self,
+            &clean_arl,
             data,
             &crate::aws::s3::S3TransferConfig::default(),
         )
@@ -1285,14 +1472,18 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn exists(&self) -> Result<bool> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let Ok(ctx) = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)
+        else {
+            return Ok(false);
+        };
         if !ctx.is_ready() && ctx.config().endpoint_for(&AwsService::S3).is_none() {
             return Ok(false);
         }
-        if !self.has_trailing_slash() {
+        if !clean_arl.has_trailing_slash() {
             if let Ok(resp) = crate::aws::s3::execute_aws_arl_request(
                 &ctx,
-                self,
+                &clean_arl,
                 crate::http::HttpMethod::Head,
                 bytes::Bytes::new(),
                 &[],
@@ -1305,7 +1496,7 @@ impl BaseURI for Arl {
             }
         }
         // Check virtual S3 folder existence via `ListObjectsV2(max-keys=1)`!
-        if let Some((bucket, prefix)) = self.s3_bucket_and_prefix() {
+        if let Some((bucket, prefix)) = clean_arl.s3_bucket_and_prefix() {
             let dir_prefix = if prefix.is_empty() {
                 String::new()
             } else {
@@ -1329,11 +1520,12 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn ls(&self, recursive: bool) -> Result<UriStream> {
-        let ctx = global_aws_context();
-        let Some((bucket, raw_prefix)) = self.s3_bucket_and_prefix() else {
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
+        let Some((bucket, raw_prefix)) = clean_arl.s3_bucket_and_prefix() else {
             // Non-S3 ARL (Bedrock / SageMaker): fallback to BaseURI default
             if self.exists().await? {
-                let u = self.to_uri()?;
+                let u = clean_arl.to_uri()?;
                 return Ok(Box::pin(stream::once(async move { Ok(u) })));
             }
             return Ok(Box::pin(stream::empty()));
@@ -1344,8 +1536,8 @@ impl BaseURI for Arl {
         }
 
         let explicit_dir = raw_prefix.is_empty() || raw_prefix.ends_with('/');
-        let preserve_http = self.scheme != Scheme::S3;
-        let self_clone = self.clone();
+        let preserve_http = clean_arl.scheme != Scheme::S3;
+        let self_clone = clean_arl;
 
         #[derive(Debug)]
         enum S3LsPhase {
@@ -1516,13 +1708,17 @@ impl BaseURI for Arl {
 
     #[cfg(not(target_arch = "wasm32"))]
     async fn delete(&self) -> Result<bool> {
-        let ctx = global_aws_context();
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let Ok(ctx) = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)
+        else {
+            return Ok(false);
+        };
         if !ctx.is_ready() && ctx.config().endpoint_for(&AwsService::S3).is_none() {
             return Ok(false);
         }
         match crate::aws::s3::execute_aws_arl_request(
             &ctx,
-            self,
+            &clean_arl,
             crate::http::HttpMethod::Delete,
             bytes::Bytes::new(),
             &[],
@@ -1539,6 +1735,44 @@ impl BaseURI for Arl {
         Err(Error::Unsupported(
             "HTTP transport requires native runtime or Node fetch bridge".to_string(),
         ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn headers(&self) -> Result<crate::http::Headers> {
+        let (clean_arl, overrides) = self.extract_aws_overrides();
+        let ctx = crate::aws::aws_context_for_overrides(&global_aws_context(), &overrides)?;
+        let media = clean_arl.media_type();
+
+        let resp = crate::aws::s3::execute_aws_arl_request(
+            &ctx,
+            &clean_arl,
+            crate::http::HttpMethod::Head,
+            bytes::Bytes::new(),
+            &[],
+        )
+        .await?;
+        if !resp.is_success() {
+            return Err(
+                crate::aws::error::AwsApiError::from_http_response(clean_arl.service(), &resp)
+                    .to_error(),
+            );
+        }
+
+        let mut hdrs = resp.headers;
+        if !hdrs.contains(crate::http::header_keys::CONTENT_TYPE) {
+            hdrs.set_media_type(&media);
+        }
+        if let Some(len) = hdrs.content_length() {
+            hdrs.insert_if_missing(crate::http::header_keys::META_BYTES, len.to_string());
+        }
+        hdrs.insert(crate::http::header_keys::META_URI, clean_arl.canonical_string());
+        hdrs.insert(crate::http::header_keys::META_SCHEME, clean_arl.scheme());
+        hdrs.insert_if_missing(
+            crate::http::header_keys::META_MEDIA_TYPE,
+            media.encoding.as_str(),
+        );
+        hdrs.compact_to_max_bytes(crate::http::MAX_METADATA_BYTES);
+        Ok(hdrs)
     }
 }
 
@@ -1905,6 +2139,13 @@ impl BaseURI for Ari {
         match self {
             Self::Arn(a) => a.delete().await,
             Self::Arl(l) => l.delete().await,
+        }
+    }
+
+    async fn headers(&self) -> Result<crate::http::Headers> {
+        match self {
+            Self::Arn(a) => a.headers().await,
+            Self::Arl(l) => l.headers().await,
         }
     }
 }

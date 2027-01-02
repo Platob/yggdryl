@@ -57,6 +57,20 @@ flowchart LR
     expect(res.html).toContain("./architecture.html#traits");
     expect(res.html).toContain("diag-flow-row");
     expect(res.html).toContain("--by a|b");
+
+    // Verify @yggdryl/site/universal modules have zero node:* imports
+    for (const rel of [
+      "../src/universal.ts",
+      "../src/catalog-meta.ts",
+      "../src/markdown.ts",
+      "../src/app-workbench.ts",
+      "../src/docs-assets.ts",
+      "../src/assets.ts",
+    ]) {
+      const full = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), rel);
+      const src = readFileSync(full, "utf8");
+      expect(src).not.toMatch(/from\s+["']node:/);
+    }
   });
 
   it("builds complete GitHub Pages portal with live @yggdryl/wasm snapshots, syntax-verified JS modules, relative links, and preview HTTP routes", async () => {

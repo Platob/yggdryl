@@ -218,6 +218,9 @@ async fn daemon_http_openai_sse_mcp_models_engine_and_agents_e2e() {
     let mut cfg = Config::default();
     cfg.cache.root_dir = tmp.path().join("cache");
     cfg.dram.dram_dir = tmp.path().join("dram");
+    cfg.aws.enabled = false;
+    cfg.aws.credentials_file = Some(tmp.path().join("no_aws_credentials"));
+    cfg.aws.config_file = Some(tmp.path().join("no_aws_config"));
 
     let topo = DeviceTopology::synthetic_discrete_gpu(
         "RTX 4090 24GB",
@@ -832,6 +835,55 @@ async fn daemon_data_write_modes_sql_iceberg_ai_memory_and_uri_fastpath_e2e() {
         .as_str()
         .unwrap()
         .contains("EngineSupervisor"));
+
+    // 6. `fs.put` / `fs.cat` / `fs.hash`, `table.convert` (.xlsx), `sql.query` (`MERGE INTO`), `sql.duckdb_ext_info`, & `dram.defragment`
+    let txt_uri = tmp
+        .path()
+        .join("hello.txt")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let put_res = rpc_call(
+        &client,
+        &base,
+        "fs.put",
+        json!({ "uri": txt_uri, "content": "Grüezi Zürich €100" }),
+    )
+    .await;
+    assert!(put_res["bytes_written"].as_u64().unwrap() > 0);
+    let cat_res = rpc_call(&client, &base, "fs.cat", json!({ "uri": txt_uri })).await;
+    assert_eq!(cat_res["text"], "Grüezi Zürich €100");
+    let hash_res = rpc_call(&client, &base, "fs.hash", json!({ "uri": txt_uri })).await;
+    assert_eq!(hash_res["xxh3_64"], put_res["xxh3_64"]);
+
+    let xlsx_uri = format!(
+        "{}#Orders",
+        tmp.path()
+            .join("orders_export.xlsx")
+            .to_string_lossy()
+            .replace('\\', "/")
+    );
+    let conv_xlsx = rpc_call(
+        &client,
+        &base,
+        "table.convert",
+        json!({ "source": parquet_uri, "target": xlsx_uri }),
+    )
+    .await;
+    assert_eq!(conv_xlsx["dst_format"], "excel");
+    assert!(conv_xlsx["rows_written"].as_u64().unwrap() >= 1);
+
+    let merge_sql = format!(
+        "MERGE INTO '{parquet_uri}' AS t USING (SELECT 99 AS order_id, 'ch' AS tenant, 900 AS ts, 99.5 AS amount, 'zrh' AS note) AS s ON t.order_id = s.order_id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *"
+    );
+    let merge_res = rpc_call(&client, &base, "sql.query", json!({ "query": merge_sql })).await;
+    assert_eq!(merge_res["dml"], true);
+    assert!(merge_res["rows_affected"].as_u64().unwrap() >= 1);
+
+    let ext_info = rpc_call(&client, &base, "sql.duckdb_ext_info", json!({})).await;
+    assert_eq!(ext_info["extension_name"], "yggdryl");
+
+    let defrag = rpc_call(&client, &base, "dram.defragment", json!({})).await;
+    assert!(defrag.get("compacted_ram_entries").is_some());
 
     handle.shutdown().await;
 }

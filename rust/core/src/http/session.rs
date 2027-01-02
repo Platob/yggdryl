@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use async_trait::async_trait;
 use bytes::Bytes;
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,7 +18,12 @@ use serde::de::DeserializeOwned;
 use crate::aws::AwsService;
 use crate::compression::BaseCompressor;
 use crate::error::{Error, Result};
-use crate::http::headers::{HttpHeaders, parse_http_date_ns};
+use crate::http::arrow_stream::{
+    ARROW_IPC_FILE_CONTENT_TYPE, ARROW_IPC_STREAM_CONTENT_TYPE, decode_byte_stream_to_arrow_stream,
+    encode_batches_to_arrow_stream_bytes, stream_response_to_arrow_batches,
+};
+use crate::http::headers::{Headers, HttpHeaders, header_keys, parse_http_date_ns};
+use crate::http::proxy::HttpProxyConfig;
 use crate::http::retry::{AdaptiveRetryPolicy, HostHealthSnapshot, HostHealthTracker};
 use crate::http::types::{
     HttpAuth, HttpMethod, HttpMetrics, HttpRequest, HttpResponse, HttpStatus, HttpStreamResponse,
@@ -25,6 +31,7 @@ use crate::http::types::{
 };
 use crate::iceberg::monotonic_now_ns;
 use crate::media::MediaType;
+use crate::memory::RecordBatchStream;
 use crate::uri::{BaseURI, ByteStream, HttpUri, StreamBatchConfig, stream_from_bytes};
 
 // =============================================================================
@@ -280,6 +287,9 @@ pub struct HttpSessionConfig {
     pub aimd_initial_concurrency: usize,
     pub aimd_min_concurrency: usize,
     pub aimd_max_concurrency: usize,
+    /// HTTP/HTTPS proxy routing and `NO_PROXY` bypass configuration (defaults to `HttpProxyConfig::from_env()`).
+    #[serde(default = "HttpProxyConfig::from_env")]
+    pub proxy: HttpProxyConfig,
 }
 
 impl Default for HttpSessionConfig {
@@ -306,6 +316,7 @@ impl Default for HttpSessionConfig {
             aimd_initial_concurrency: 16,
             aimd_min_concurrency: 2,
             aimd_max_concurrency: 64,
+            proxy: HttpProxyConfig::from_env(),
         }
     }
 }
@@ -345,6 +356,11 @@ impl HttpSessionConfig {
     pub fn with_circuit_breaker(mut self, threshold: u32, cooldown_ns: i64) -> Self {
         self.circuit_failure_threshold = threshold.max(2);
         self.circuit_cooldown_ns = cooldown_ns.max(1_000_000);
+        self
+    }
+
+    pub fn with_proxy(mut self, proxy: HttpProxyConfig) -> Self {
+        self.proxy = proxy;
         self
     }
 }
@@ -1020,6 +1036,8 @@ impl NativeHttpSession {
         let mut builder = reqwest::Client::builder()
             // Redirects are handled by Yggdryl's session loop for cross-origin auth safety & CookieJar updates
             .redirect(reqwest::redirect::Policy::none())
+            // Proxy routing is governed deterministically by `config.proxy` (`HttpProxyConfig`)
+            .no_proxy()
             .connect_timeout(Duration::from_nanos(config.connect_timeout_ns.max(1_000_000) as u64))
             .pool_idle_timeout(Duration::from_nanos(config.pool_idle_timeout_ns.max(1_000_000) as u64))
             .pool_max_idle_per_host(config.pool_max_idle_per_host)
@@ -1027,6 +1045,64 @@ impl NativeHttpSession {
 
         if let Some(ka_ns) = config.tcp_keepalive_ns {
             builder = builder.tcp_keepalive(Duration::from_nanos(ka_ns.max(1_000_000) as u64));
+        }
+
+        if config.proxy.has_any_proxy() {
+            if let Some(raw_http) = config
+                .proxy
+                .http_proxy
+                .as_deref()
+                .or(config.proxy.all_proxy.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (clean_url, creds) = config.proxy.resolve_proxy_endpoint_and_auth(raw_http);
+                let p_cfg = config.proxy.clone();
+                let mut http_proxy =
+                    reqwest::Proxy::custom(move |url: &reqwest::Url| -> Option<String> {
+                        let scheme = url.scheme();
+                        if !matches!(scheme, "http" | "ws") {
+                            return None;
+                        }
+                        let host = url.host_str().unwrap_or("");
+                        let port = url.port_or_known_default();
+                        p_cfg
+                            .proxy_for_scheme(scheme, host, port)
+                            .map(|_| clean_url.clone())
+                    });
+                if let Some((user, pass)) = creds {
+                    http_proxy = http_proxy.basic_auth(&user, &pass);
+                }
+                builder = builder.proxy(http_proxy);
+            }
+
+            if let Some(raw_https) = config
+                .proxy
+                .https_proxy
+                .as_deref()
+                .or(config.proxy.all_proxy.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let (clean_url, creds) = config.proxy.resolve_proxy_endpoint_and_auth(raw_https);
+                let p_cfg = config.proxy.clone();
+                let mut https_proxy =
+                    reqwest::Proxy::custom(move |url: &reqwest::Url| -> Option<String> {
+                        let scheme = url.scheme();
+                        if matches!(scheme, "http" | "ws") {
+                            return None;
+                        }
+                        let host = url.host_str().unwrap_or("");
+                        let port = url.port_or_known_default();
+                        p_cfg
+                            .proxy_for_scheme(scheme, host, port)
+                            .map(|_| clean_url.clone())
+                    });
+                if let Some((user, pass)) = creds {
+                    https_proxy = https_proxy.basic_auth(&user, &pass);
+                }
+                builder = builder.proxy(https_proxy);
+            }
         }
 
         let client = builder
@@ -1510,6 +1586,64 @@ impl HttpSession {
         let req = HttpRequest::get(target)?.with_header("accept", "application/x-ndjson");
         let stream_resp = self.send_stream(req).await?.ensure_success().await?;
         Ok(stream_resp.into_ndjson_stream())
+    }
+
+    /// Encodes `batches` + `< 65 KB` `meta` into an Apache Arrow IPC stream
+    /// (`application/vnd.apache.arrow.stream`) and posts them to `target`.
+    pub async fn post_arrow_batches(
+        &self,
+        target: impl IntoHttpTarget,
+        batches: &[RecordBatch],
+        meta: Option<&Headers>,
+    ) -> Result<HttpResponse> {
+        let payload = encode_batches_to_arrow_stream_bytes(batches, meta)?;
+        let mut req = HttpRequest::post(target)?
+            .with_header(header_keys::CONTENT_TYPE, ARROW_IPC_STREAM_CONTENT_TYPE)
+            .with_header(
+                "accept",
+                format!("{ARROW_IPC_STREAM_CONTENT_TYPE}, {ARROW_IPC_FILE_CONTENT_TYPE}, application/json"),
+            )
+            .with_bytes(payload);
+        if let Some(m) = meta {
+            for (k, v) in m.to_http_wire_headers() {
+                if !matches!(
+                    k.as_str(),
+                    "content-type" | "content-length" | "content-encoding" | "host"
+                ) {
+                    req = req.with_header(k, v);
+                }
+            }
+        }
+        self.send(req).await
+    }
+
+    /// Fetches an Apache Arrow IPC stream (or `ARROW1` file) from `target` via HTTP `GET`,
+    /// returning merged `< 65 KB` [`Headers`] (`HttpResponse` + `Schema::metadata()`) and decoded batches.
+    pub async fn fetch_arrow_batches(
+        &self,
+        target: impl IntoHttpTarget,
+    ) -> Result<(Headers, Vec<RecordBatch>)> {
+        let req = HttpRequest::get(target)?.with_header(
+            "accept",
+            format!("{ARROW_IPC_STREAM_CONTENT_TYPE}, {ARROW_IPC_FILE_CONTENT_TYPE}"),
+        );
+        let resp = self.send(req).await?;
+        stream_response_to_arrow_batches(resp).await
+    }
+
+    /// Opens an incremental live [`RecordBatchStream`] from an HTTP Arrow IPC endpoint (`2xx` verified).
+    pub async fn stream_arrow_batches(
+        &self,
+        target: impl IntoHttpTarget,
+    ) -> Result<RecordBatchStream> {
+        let req = HttpRequest::get(target)?.with_header(
+            "accept",
+            format!("{ARROW_IPC_STREAM_CONTENT_TYPE}, {ARROW_IPC_FILE_CONTENT_TYPE}"),
+        );
+        let stream_resp = self.send_stream(req).await?.ensure_success().await?;
+        Ok(decode_byte_stream_to_arrow_stream(
+            stream_resp.into_byte_stream(),
+        ))
     }
 }
 

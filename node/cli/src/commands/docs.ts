@@ -7,10 +7,14 @@ export const DOC_TOPICS = [
   "placement",
   "engine",
   "agents",
+  "fs",
+  "table",
   "data",
   "io-modes",
   "sql",
+  "duckdb-ext",
   "iceberg",
+  "aws",
   "connections",
   "mcp",
 ] as const;
@@ -21,12 +25,13 @@ export function registerDocsCommand(program: Command, getCtx: () => CliContext):
   program
     .command("docs")
     .summary(
-      "Read built-in reference guides or build & preview the GitHub Pages documentation site (`build`, `serve`, or `<topic>`)",
+      "Read built-in reference guides or build & preview the GitHub Pages documentation site (`build`, `serve`, `show <topic>`, or `<topic>`)",
     )
     .argument(
       "[topic]",
-      `Topic (${DOC_TOPICS.join(", ")}) or GitHub Pages action (build, serve)`,
+      `Topic (${DOC_TOPICS.join(", ")}) or action (show, build, serve)`,
     )
+    .argument("[subtopic]", "Topic name when `yggdryl docs show <topic>` is used")
     .option("--build", "Compile the full GitHub Pages documentation & WASM playground into ./docs")
     .option("--serve", "Launch a local GitHub Pages preview server over ./docs")
     .option("--out <dir>", "Output/root directory for GitHub Pages documentation (default: ./docs)")
@@ -38,9 +43,11 @@ export function registerDocsCommand(program: Command, getCtx: () => CliContext):
     .option("--open", "Open the local GitHub Pages preview URL in your default browser")
     .option("--smoke-exit", "Verify local GitHub Pages server routes and exit cleanly (for CI/testing)")
     .option("--json", "Output machine-readable JSON")
-    .action(async (topic, opts) => {
+    .action(async (topic, subtopic, opts) => {
       const { runDocsCommand } = await import("./docs-runtime.js");
-      await runDocsCommand(getCtx(), topic, {
+      const effectiveTopic =
+        topic?.trim().toLowerCase() === "show" ? subtopic : topic;
+      await runDocsCommand(getCtx(), effectiveTopic, {
         build: opts.build,
         serve: opts.serve,
         out: opts.out,

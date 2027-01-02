@@ -8,12 +8,40 @@ let liveCatalog = window.__YGGDRYL_INITIAL_CATALOG__ || null;
 let activePresetKey = "apple_m4_max_64g";
 let activeSubTab = "explore"; // 'explore' | 'yours'
 let activeFamily = "all";
-let activeFilterTag = "popular"; // 'popular' | 'moe' | 'reasoning' | 'finetunes'
+let activeFilterTag = "popular"; // 'popular' | 'moe' | 'reasoning' | 'finetunes' | 'aws'
 let sortMode = "recommended"; // 'recommended' | 'speed' | 'size'
 let selectedPickId = null;
 let expandedRowIds = new Set();
 let remoteHfHits = [];
+let liveAwsModels = [];
 let hfSearchTimer = null;
+
+function getAwsCloudBadge(spec, entry) {
+  const locKind = String(spec?.location?.kind || entry?.location?.kind || "").toLowerCase();
+  const provider = String(spec?.provider || entry?.provider || "").toLowerCase();
+  const id = String(spec?.id || entry?.id || "").toLowerCase();
+  if (
+    locKind === "aws_sagemaker" ||
+    provider.includes("sagemaker") ||
+    id.startsWith("sagemaker:")
+  ) {
+    return "☁️ AWS SageMaker";
+  }
+  if (
+    locKind === "aws_bedrock" ||
+    provider.includes("bedrock") ||
+    provider === "aws" ||
+    id.startsWith("bedrock:") ||
+    id.startsWith("anthropic.") ||
+    id.startsWith("amazon.") ||
+    id.startsWith("us.anthropic.") ||
+    id.startsWith("eu.anthropic.") ||
+    id.startsWith("us.amazon.")
+  ) {
+    return "☁️ AWS Bedrock";
+  }
+  return "";
+}
 
 // Curated Hugging Face metadata enrichment (downloads/mo, author org, quant count, tags)
 const HF_CATALOG_ENRICHMENT = {
@@ -474,6 +502,12 @@ function renderModelsScreen() {
   }
 
   const combined = [...models];
+  for (const awsEntry of liveAwsModels) {
+    const awsId = String(awsEntry?.spec?.id || awsEntry?.id || "").toLowerCase();
+    if (awsId && !combined.some((m) => String(m?.spec?.id || m?.id || "").toLowerCase() === awsId)) {
+      combined.push(awsEntry);
+    }
+  }
   for (const hit of remoteHfHits) {
     if (!combined.some((m) => String(m.spec?.location?.repo_id || "").toLowerCase() === String(hit.spec.id).toLowerCase())) {
       combined.push(hit);
@@ -481,18 +515,20 @@ function renderModelsScreen() {
   }
 
   const filtered = combined.filter((entry) => {
-    const spec = entry.spec || {};
-    const id = String(spec.id || "");
-    const fam = String(spec.family || "").toLowerCase();
+    const spec = entry.spec || entry || {};
+    const id = String(spec.id || entry.id || "");
+    const fam = String(spec.family || entry.family || "").toLowerCase();
     const repo = String(spec.location?.repo_id || "");
-    const meta = entry.hfMeta || HF_CATALOG_ENRICHMENT[id] || { tags: ["popular"] };
+    const awsBadge = getAwsCloudBadge(spec, entry);
+    const baseMeta = entry.hfMeta || HF_CATALOG_ENRICHMENT[id] || { tags: ["popular"] };
+    const tags = awsBadge ? Array.from(new Set([...(baseMeta.tags || []), "aws"])) : (baseMeta.tags || []);
 
     if (activeFamily !== "all" && !fam.includes(activeFamily)) return false;
-    if (!query && activeFilterTag !== "popular" && !(meta.tags || []).includes(activeFilterTag)) {
+    if (!query && activeFilterTag !== "popular" && !tags.includes(activeFilterTag)) {
       return false;
     }
     if (query) {
-      const hay = (id + " " + (spec.display_name || "") + " " + fam + " " + repo).toLowerCase();
+      const hay = (id + " " + (spec.display_name || "") + " " + fam + " " + repo + " " + awsBadge).toLowerCase();
       if (!hay.includes(query)) return false;
     }
     return true;
@@ -505,41 +541,51 @@ function renderModelsScreen() {
     filtered.sort((a, b) => weightOf(a) - weightOf(b));
   }
 
-  if (filtered.length > 0 || query) {
+  if (filtered.length > 0 || query || activeFilterTag === "aws") {
     listEl.innerHTML = filtered.length === 0
-      ? '<div class="app-panel" style="color:var(--app-muted)">No models matched "' + escapeHtml(query) + '". Try searching "qwen", "deepseek", "llama", or "mistral".</div>'
+      ? (activeFilterTag === "aws" && !query
+          ? '<div class="app-panel" style="color:var(--app-muted)"><strong>☁️ AWS Bedrock &amp; SageMaker Discovery</strong><p style="margin-top:6px">No live AWS cloud models are currently hydrated in this static browser session. Run <code>yggdryl aws sso login</code> or configure AWS credentials and run <code>yggdryl models list --provider aws</code> / <code>yggdryl aws bedrock models</code> (or connect to a live <code>yggdryl serve</code> daemon) to stream discovered Bedrock foundation models, inference profiles, and SageMaker endpoints.</p></div>'
+          : '<div class="app-panel" style="color:var(--app-muted)">No models matched "' + escapeHtml(query) + '". Try searching "qwen", "deepseek", "llama", or "mistral".</div>')
       : filtered.map((entry) => {
-        const spec = entry.spec || {};
-        const plan = entry.plan || {};
-        const id = String(spec.id || "model");
+        const spec = entry.spec || entry || {};
+        const plan = entry.plan || entry.placement || {};
+        const id = String(spec.id || entry.id || "model");
+        const awsBadge = getAwsCloudBadge(spec, entry);
         const meta = entry.hfMeta || HF_CATALOG_ENRICHMENT[id] || {
-          downloads: "1.4M / mo",
-          author: String(spec.location?.repo_id || "Qwen/GGUF").split("/")[0],
-          quants: 10,
-          best: String(spec.precision || "Q4_K_M").toUpperCase(),
+          downloads: awsBadge ? "AWS Managed" : "1.4M / mo",
+          author: awsBadge ? (awsBadge.includes("SageMaker") ? "aws-sagemaker" : "aws-bedrock") : String(spec.location?.repo_id || "Qwen/GGUF").split("/")[0],
+          quants: awsBadge ? 1 : 10,
+          best: String(spec.precision || (awsBadge ? "BF16" : "Q4_K_M")).toUpperCase(),
         };
         const repoId = String(spec.location?.repo_id || id);
         const weightFallback = Math.max(80_000_000, Number(spec.params_millions || 7000) * 580_000);
-        const res = describeResidency(plan, totalCap);
+        const res = awsBadge
+          ? { label: awsBadge, pct: 100, dashed: false, footprintBytes: 0 }
+          : describeResidency(plan, totalCap);
         const footprint = (Number(plan.vram_bytes || 0) + Number(plan.host_ram_bytes || 0) + Number(plan.ssd_streamed_bytes || 0)) || weightFallback;
         const tokS = Number(plan.estimated_decode_tok_per_sec || 0);
-        const speedStr = tokS > 0 ? "Est. " + Math.max(1, Math.round(tokS)) + " tok/s" : "Est. 4 tok/s";
+        const speedStr = awsBadge && tokS <= 0
+          ? "Cloud API"
+          : tokS > 0 ? "Est. " + Math.max(1, Math.round(tokS)) + " tok/s" : "Est. 4 tok/s";
         const isExp = expandedRowIds.has(id);
-        const pullCmd = "yggdryl pull " + id;
+        const pullCmd = awsBadge ? "yggdryl aws bedrock test --model " + id : "yggdryl pull " + id;
         const askCmd = 'yggdryl ask -m ' + id + ' "Explain our Apache Iceberg v3 schema"';
+        const badgeHtml = awsBadge ? '<span class="aws-cloud-badge">' + escapeHtml(awsBadge) + '</span>' : '';
 
         return '<div class="hf-row-card' + (isExp ? " expanded" : "") + '" data-row-id="' + escapeHtml(id) + '">' +
           '<div class="hf-row-main">' +
             '<div class="hf-row-ident">' +
               '<div class="model-logo">' + getFamilyLogoSvg(spec.family || id) + '</div>' +
               '<div style="min-width:0">' +
-                '<div class="hf-row-title">' + escapeHtml(cleanDisplayName(spec)) + '</div>' +
+                '<div class="hf-row-title">' + escapeHtml(cleanDisplayName(spec)) + badgeHtml + '</div>' +
                 '<div class="hf-row-sub">' +
-                  '<span>↓ ' + escapeHtml(meta.downloads) + '</span>' +
+                  '<span>' + (awsBadge ? '☁ ' : '↓ ') + escapeHtml(meta.downloads) + '</span>' +
                   '<span>·</span>' +
-                  '<a href="https://huggingface.co/' + escapeHtml(repoId) + '" target="_blank" rel="noopener noreferrer" data-ext-link="1" style="color:var(--app-muted)">' + escapeHtml(meta.author) + ' ↗</a>' +
+                  (awsBadge
+                    ? '<span style="color:var(--app-muted)">' + escapeHtml(meta.author) + '</span>'
+                    : '<a href="https://huggingface.co/' + escapeHtml(repoId) + '" target="_blank" rel="noopener noreferrer" data-ext-link="1" style="color:var(--app-muted)">' + escapeHtml(meta.author) + ' ↗</a>') +
                   '<span>·</span>' +
-                  '<span>' + escapeHtml(String(meta.quants)) + ' quants</span>' +
+                  '<span>' + (awsBadge ? escapeHtml(id) : escapeHtml(String(meta.quants)) + ' quants') + '</span>' +
                 '</div>' +
               '</div>' +
             '</div>' +
@@ -548,7 +594,7 @@ function renderModelsScreen() {
               '<div class="hf-metric-sub">' + escapeHtml(res.label) + '</div>' +
             '</div>' +
             '<div class="hf-metric-col hf-size-col">' +
-              '<div class="hf-metric-val">' + escapeHtml(formatGB(footprint)) + '</div>' +
+              '<div class="hf-metric-val">' + (awsBadge ? "Managed" : escapeHtml(formatGB(footprint))) + '</div>' +
               '<div class="hf-metric-sub">Best: ' + escapeHtml(meta.best) + '</div>' +
             '</div>' +
             '<div class="hf-chevron">' +
@@ -557,14 +603,14 @@ function renderModelsScreen() {
           '</div>' +
           '<div class="hf-row-detail">' +
             '<div class="tier-mini-grid">' +
-              '<div class="tier-mini-box"><div class="tier-mini-title">Placement Strategy</div><div class="tier-mini-val">' + escapeHtml(String(plan.mode?.kind || "tiered")) + '</div></div>' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">Placement Strategy</div><div class="tier-mini-val">' + escapeHtml(awsBadge || String(plan.mode?.kind || "tiered")) + '</div></div>' +
               '<div class="tier-mini-box"><div class="tier-mini-title">Negotiated Context</div><div class="tier-mini-val">' + (Number(plan.served_context_tokens || 0) > 0 ? Math.round(Number(plan.served_context_tokens) / 1024) + "K tokens" : "Auto-stream") + '</div></div>' +
               '<div class="tier-mini-box"><div class="tier-mini-title">KV Precision</div><div class="tier-mini-val">' + escapeHtml(String(plan.kv_precision || "q8_0").toUpperCase()) + '</div></div>' +
-              '<div class="tier-mini-box"><div class="tier-mini-title">Hugging Face Repo</div><div class="tier-mini-val" style="font-size:12px">' + escapeHtml(repoId) + '</div></div>' +
+              '<div class="tier-mini-box"><div class="tier-mini-title">' + (awsBadge ? "AWS Model Identifier" : "Hugging Face Repo") + '</div><div class="tier-mini-val" style="font-size:12px">' + escapeHtml(repoId) + '</div></div>' +
             '</div>' +
             '<div class="cli-strip">' +
               '<code>' + escapeHtml(pullCmd + " && " + askCmd) + '</code>' +
-              '<button type="button" class="ygg-btn" data-copy-text="' + escapeHtml(pullCmd) + '">Copy Pull Command</button>' +
+              '<button type="button" class="ygg-btn" data-copy-text="' + escapeHtml(pullCmd) + '">' + (awsBadge ? "Copy Test Command" : "Copy Pull Command") + '</button>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -843,5 +889,26 @@ document.getElementById("chat-send-btn")?.addEventListener("click", async () => 
     renderEngineScreen();
   } catch {
     if (badgeText) badgeText.textContent = "Catalog Ready";
+  }
+
+  // Non-blocking live server probe for dynamically discovered AWS Bedrock & SageMaker models
+  if (typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost")) {
+    try {
+      const rpcResp = await fetch("./api/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "models.list", params: { all: true, provider: "aws" } }),
+      });
+      if (rpcResp.ok) {
+        const rpcData = await rpcResp.json();
+        const discovered = rpcData?.result?.models || (Array.isArray(rpcData?.result) ? rpcData.result : []);
+        if (Array.isArray(discovered) && discovered.length > 0) {
+          liveAwsModels = discovered;
+          renderModelsScreen();
+        }
+      }
+    } catch {
+      // Static docs server without /api/rpc — ignore quietly
+    }
   }
 })();

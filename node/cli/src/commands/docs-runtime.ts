@@ -24,32 +24,33 @@ export const DOC_ARTICLES: Record<DocTopic, DocArticle> = {
   overview: {
     topic: "overview",
     title: "Yggdryl Unified Runtime Overview",
-    summary: "Local-first 3-Tier Inference Engine, Managed UUIDv7 Agents, and Arrow/DuckDB/Iceberg Data Platform",
+    summary: "Local-first 3-Tier Inference Engine, Managed UUIDv7 Agents, Universal JS WASM & 10-Format Data Platform",
     body: `# Yggdryl Overview
 
-Yggdryl unifies high-throughput 3-tier local AI inference, recursive UUIDv7 agents, and zero-copy analytical data I/O in one cohesive CLI & background daemon (\`yggdryl-daemon\`):
+Yggdryl unifies high-throughput 3-tier local + AWS AI inference, recursive UUIDv7 agents, and zero-copy analytical data I/O in one cohesive CLI, pure universal JS WebAssembly core (\`@yggdryl/wasm/universal\`), and background daemon (\`yggdryl-daemon\`):
 
 - **Service & MemoryLedger**: \`yggdryl serve --background\`, \`yggdryl site --open\`, \`yggdryl status\`, \`yggdryl hardware\`, \`yggdryl memory set --vram-max 16G --ram-max 32G\`.
-- **Managed Models & 3-Tier Placement**: \`yggdryl models recommend\`, \`yggdryl models show <id>\`, \`yggdryl pull <id>\`, \`yggdryl models load <id>\`.
+- **Managed Models (Local 3-Tier & Live AWS Bedrock/SageMaker)**: \`yggdryl models recommend\`, \`yggdryl models list --provider aws\`, \`yggdryl models show <id>\`, \`yggdryl pull <id>\`.
 - **Adaptive 3-Tier Engine**: \`yggdryl engine status\`, \`yggdryl engine ledger\`, \`yggdryl engine flex\`, \`yggdryl engine goal low_latency\`.
 - **Managed UUIDv7 Agents & @A2A**: \`yggdryl ask "..."\`, \`yggdryl chat\`, \`yggdryl agents tree\`, \`yggdryl agents route "..."\`.
-- **Universal Data, DuckDB 2.0 SQL & Apache Iceberg v3**: \`yggdryl data read/write/convert\`, \`yggdryl sql\`, \`yggdryl iceberg query\`, \`yggdryl uri\`.
-- **GitHub Pages Docs & Browser WASM Playground**: \`yggdryl docs build\`, \`yggdryl docs serve --open\`.
-- **Coding Harness Connections & MCP**: \`yggdryl connections connect claude-code\`, \`yggdryl mcp serve\`.`,
+- **Universal Filesystem & 10-Format Table I/O**: \`yggdryl fs ls|glob|cat|put|cp|mv|rm|stat|hash|compress|zip\`, \`yggdryl table read|write|convert|schema|stats|compact\`.
+- **URI-Native DuckDB 2.0 SQL & Apache Iceberg v3**: \`yggdryl sql "SELECT ... FROM './users.arrow'"\`, \`yggdryl sql --install-duckdb-ext\`, \`yggdryl iceberg query\`.
+- **AWS Cloud (\`iam\`, \`sso\`, \`bedrock\`, \`s3tables\`)**: \`yggdryl aws sso login\`, \`yggdryl aws iam ensure-permissions\`, \`yggdryl aws bedrock models\`.
+- **Coding Harness Connections & MCP**: \`yggdryl connections add claude-code\`, \`yggdryl mcp serve --stdio\`.`,
   },
   models: {
     topic: "models",
-    title: "Managed Models & Quant-Ladder Discovery",
-    summary: "Discover, pull, register, load, and tune GGUF & Safetensors models",
+    title: "Managed Local & AWS Cloud Models",
+    summary: "Discover, pull, register, load, and tune local GGUF/Safetensors & live AWS Bedrock/SageMaker models",
     body: `# Managed Models
 
-Yggdryl evaluates every candidate model against your live 3-tier hardware profile:
+Yggdryl evaluates local models against your live 3-tier hardware profile and dynamically discovers AWS Bedrock & SageMaker models when connected to AWS:
 
-- \`yggdryl models recommend\` — Ranks usable models (\`>= 10 tok/s\`) by intelligence index and selects the optimal quantization rung.
+- \`yggdryl models recommend\` — Ranks usable local models (\`>= 10 tok/s\`) by intelligence index.
+- \`yggdryl models list --provider <all|local|aws|bedrock|sagemaker>\` — Lists local 3-tier models alongside live discovered AWS Bedrock foundation models, inference profiles, and SageMaker endpoints.
 - \`yggdryl models search <query> --fits\` — Searches catalog models that fit your VRAM + Host DRAM + SSD budget.
 - \`yggdryl models pull <model> --drafter auto --context 64K\` — Downloads weights and negotiates speculative decoding + context window.
-- \`yggdryl models context <model> 128K\` — Updates negotiated context window (\`32k\`, \`64K\`, \`256k\`, \`1m\`, \`auto\`).
-- \`yggdryl models sampling <model> --temperature 0.2 --top-p 0.9\` — Tunes default sampling parameters.`,
+- \`yggdryl models context <model> 128K\` & \`yggdryl models sampling <model> --temperature 0.2\`.`,
   },
   placement: {
     topic: "placement",
@@ -86,24 +87,55 @@ The Yggdryl \`MemoryLedger\` separates **Committed** bytes (pinned active weight
 
 Every Yggdryl agent is addressed by a time-ordered UUIDv7 and \`agent://\` URI and can coordinate nested \`@A2A\` child specialists:
 
-- \`yggdryl agents create --name architect --role "System architect"\`
-- \`yggdryl agents child create architect --name sql-expert --role "SQL & Iceberg specialist"\`
+- \`yggdryl agents new architect --role "System architect"\`
+- \`yggdryl agents child add --agent architect --name sql-expert --specialty sql\`
 - \`yggdryl agents tree\` — Renders the recursive ASCII hierarchy of specialist agents.
-- \`yggdryl agents route architect "Optimize Iceberg partition pruning"\` — Previews \`MoeRouter\` specialist selection.
+- \`yggdryl agents route "Optimize Iceberg partition pruning"\` — Previews \`MoeRouter\` specialist selection.
 - \`yggdryl agents delegate architect --to sql-expert "Write migration query"\`.`,
+  },
+  fs: {
+    topic: "fs",
+    title: "Universal BaseURI Filesystem, <65 KB Headers & Streaming XXH3 (`yggdryl fs`)",
+    summary: "ls, glob, UTF-8/CP-1252 cat, put, cp, mv, rm, <65 KB stat/headers, XXH3-64/128 hash, codecs & ZIP archives",
+    body: `# Universal Filesystem & Byte-Stream CLI (\`yggdryl fs\`)
+
+\`yggdryl fs\` routes every path, archive entry, \`mem://\` buffer, HTTP stream, and \`s3://\` locator through \`BaseURI\`:
+
+- \`yggdryl fs ls s3://lake/events/ --recursive\` & \`yggdryl fs glob "s3://lake/**/*.parquet"\`
+- \`yggdryl fs cat ./legacy-report.txt\` — Automatically sanitizes UTF-8 and Windows-1252 (CP-1252) text.
+- \`yggdryl fs put s3://lake/notes.txt --content "hello"\` (or \`--input ./local.txt\` / piped stdin).
+- \`yggdryl fs cp ./local/dir s3://lake/backup --recursive\`, \`yggdryl fs mv <src> <dst>\`, \`yggdryl fs rm <uri> -r\`.
+- \`yggdryl fs stat s3://lake/part-0.parquet\` — Displays generalized \`< 65 KB\` \`Headers\`, \`MediaType\`, byte length, and \`xxh3_64\`.
+- \`yggdryl fs hash ./weights.safetensors --seed 0\` — Streams 64-bit \`xxh3_64\` and 128-bit \`xxh3_128\` digests at wire speed.
+- \`yggdryl fs compress\`, \`yggdryl fs decompress\`, and \`yggdryl fs zip list|pack|unpack\`.`,
+  },
+  table: {
+    topic: "table",
+    title: "Universal 10-Format Table I/O & Compaction (`yggdryl table`)",
+    summary: "Parquet, Arrow IPC, Iceberg v3, DRAM, Avro, Excel (.xlsx/.xlsm), JSONL, JSON, CSV, TSV + <65 KB Arrow metadata",
+    body: `# Universal 10-Format Table I/O (\`yggdryl table\`)
+
+\`yggdryl table\` provides structured Apache Arrow 60 tabular operations across all 10 formats (including **Excel \`.xlsx\` / \`.xlsm\`** workbooks via \`--sheet <name>\`, \`#SheetName\`, or \`?sheet=SheetName\`):
+
+- \`yggdryl table read ./finance.xlsx --sheet Revenue --where "amount > 1000" --limit 25\`
+- \`yggdryl table write ./lake/users.parquet --input @users.json --mode merge-by --by id --order-by ts_ns --keep last\`
+- \`yggdryl table convert ./finance.xlsx#Revenue s3://lake/revenue.parquet --mode overwrite\`
+- \`yggdryl table schema ./lake/users.parquet\` — Inspects Arrow types and compacted \`< 65 KB\` schema metadata.
+- \`yggdryl table stats ./lake/users.parquet\` — Inspects row counts, byte sizes, and column min/max zone maps.
+- \`yggdryl table compact ./lake/events --chunk-rows 262144\` — Compacts multi-part segments into optimal chunks.`,
   },
   data: {
     topic: "data",
-    title: "Universal BaseTable Data Read / Write / Convert",
-    summary: "Zero-copy streaming I/O across Arrow IPC, Iceberg v3, DRAM, Parquet, JSON, JSONL, CSV, TSV, and Avro",
-    body: `# Universal Data I/O
+    title: "Universal BaseTable Data Read / Write / Convert (`yggdryl data` Alias)",
+    summary: "Backwards-compatible unified CLI alias spanning `yggdryl table` and `yggdryl fs` across all 10 formats",
+    body: `# Universal Data I/O (\`yggdryl data\`, \`yggdryl table\`, \`yggdryl fs\`)
 
-Yggdryl's \`BaseTable\` & \`Table\` abstractions read, filter, write, and convert across 9 structured formats in both single-file and partitioned folder modes:
+Yggdryl provides dedicated \`yggdryl table\` (10-format tabular I/O) and \`yggdryl fs\` (filesystem, headers, hashing & codecs) commands while preserving \`yggdryl data\` as a 100% compatible umbrella alias:
 
-- \`yggdryl data read s3://bucket/events.parquet --where "latency_ms > 50" --select "id,ts_ns,latency_ms" --limit 20\`
-- \`yggdryl data write ./out/users.parquet --input @users.json --mode merge-by --by id --order-by updated_ns --keep last\`
-- \`yggdryl data convert ./raw.jsonl ./lake/events --target-format iceberg --mode append-by --by event_id\`
-- \`yggdryl data schema <uri>\` & \`yggdryl data stats <uri>\` — Inspect Arrow types and zone-map min/max statistics.`,
+- \`yggdryl table read s3://bucket/events.parquet --where "latency_ms > 50" --select "id,ts_ns,latency_ms"\`
+- \`yggdryl table write ./out/users.parquet --input @users.json --mode merge-by --by id --order-by updated_ns --keep last\`
+- \`yggdryl table convert ./workbook.xlsx --sheet Sales ./lake/sales.parquet --mode overwrite\`
+- \`yggdryl fs ls\`, \`yggdryl fs glob\`, \`yggdryl fs stat\`, \`yggdryl fs hash\`, \`yggdryl fs compress\`, \`yggdryl fs zip\`.`,
   },
   "io-modes": {
     topic: "io-modes",
@@ -111,7 +143,7 @@ Yggdryl's \`BaseTable\` & \`Table\` abstractions read, filter, write, and conver
     summary: "append, overwrite, overwrite-range, append-by, merge-by, error-if-exists with --by / --order-by / --keep",
     body: `# Generic Write Modes & BySelector
 
-Every \`yggdryl data write\`, \`yggdryl data convert\`, and \`yggdryl sql --out\` command supports all 6 generic write modes:
+Every \`yggdryl table write\`, \`yggdryl table convert\`, \`yggdryl data write\`, and \`yggdryl sql\` DML / \`--out\` command supports all 6 generic write modes:
 
 1. \`append\` — Appends incoming Arrow batches directly.
 2. \`overwrite\` — Atomically replaces the target dataset.
@@ -122,19 +154,62 @@ Every \`yggdryl data write\`, \`yggdryl data convert\`, and \`yggdryl sql --out\
   },
   sql: {
     topic: "sql",
-    title: "DuckDB 2.0 & Vectorized Arrow Expression SQL",
-    summary: "Query local, S3, DRAM, and Iceberg datasets directly with URI table bindings",
-    body: `# DuckDB 2.0 & Arrow Expression SQL
+    title: "URI-Native DuckDB 2.0 SQL & MERGE INTO / WRITE INTO DML",
+    summary: "Query and upsert local, S3, Excel, DRAM, and Iceberg URIs directly inline without --bind",
+    body: `# URI-Native DuckDB 2.0 SQL & DML
 
-Bind any combination of Parquet, Arrow IPC, Iceberg v3, DRAM, JSONL, or CSV URIs into a single SQL query:
+Query any of Yggdryl's 10 table formats directly by inline URI path—no \`--bind\` required—and run transactional \`MERGE INTO\` or \`WRITE INTO\` DML directly against files, S3, or Iceberg v3:
 
 \`\`\`bash
-yggdryl sql "SELECT u.tier, COUNT(*) AS n FROM users u JOIN events e ON u.id = e.user_id GROUP BY 1" \\
-  --bind users=s3://lake/users.parquet --bind events=./local/events.arrow \\
-  --style box
+# 1. Direct inline URI JOIN across Arrow IPC and Zstd-compressed JSONL
+yggdryl sql "
+  SELECT u.id, u.region, COUNT(e.event_id) AS events, SUM(e.amount) AS revenue
+  FROM './dim_users.arrow' u
+  LEFT JOIN './fact_events.jsonl.zst' e ON u.id = e.user_id
+  GROUP BY u.id, u.region
+"
+
+# 2. URI-native MERGE INTO upsert directly into Parquet / S3 / Iceberg v3
+yggdryl sql "
+  MERGE INTO './mart_revenue.parquet' AS m
+  USING (
+    SELECT u.id, u.region, SUM(e.amount) AS revenue
+    FROM './dim_users.arrow' u
+    JOIN './fact_events.jsonl.zst' e ON u.id = e.user_id
+    GROUP BY u.id, u.region
+  ) AS s
+  ON m.id = s.id
+  WHEN MATCHED THEN UPDATE SET *
+  WHEN NOT MATCHED THEN INSERT *
+"
 \`\`\`
 
-Materialize results directly to any output table URI with \`--out ./agg.parquet --mode merge-by --by tier\`.`,
+Run \`yggdryl sql --install-duckdb-ext\` or \`yggdryl docs show duckdb-ext\` for standalone DuckDB extension details.`,
+  },
+  "duckdb-ext": {
+    topic: "duckdb-ext",
+    title: "Installing & Loading the Yggdryl DuckDB Extension",
+    summary: "Embedded zero-install vs standalone DuckDB INSTALL/LOAD and all registered yggdryl_* table & scalar functions",
+    body: `# Yggdryl DuckDB Extension Guide
+
+Yggdryl's DuckDB 2.0 integration works in two modes:
+
+1. **Zero-Install Embedded Mode**: Built directly into \`yggdryl sql "..."\`, \`yggdryl-daemon\`, and MCP \`yggdryl_sql\`. Inspect active status anytime with \`yggdryl sql --install-duckdb-ext\`.
+2. **Standalone DuckDB CLI / Python / Node.js**:
+   \`\`\`sql
+   INSTALL yggdryl FROM community;
+   LOAD yggdryl;
+
+   -- Or load a locally built unsigned extension binary:
+   -- duckdb -unsigned -c "LOAD './yggdryl.duckdb_extension';"
+   \`\`\`
+
+Registered Table & Scalar Functions:
+- \`yggdryl_scan('<uri>')\` — Zero-copy Arrow C Data scan over all 10 formats, \`.gz/.zst/.lz4\`, \`.zip#entry\`, \`.xlsx#Sheet\`, \`s3://\`, \`mem://\`.
+- \`yggdryl_iceberg('<uri>')\` — Apache Iceberg v3 table scan honoring \`DeletionVector\`s, branches, and snapshots.
+- \`yggdryl_ls('<uri>', recursive)\` & \`yggdryl_glob('<pattern>')\` — Storage directory & glob discovery as SQL tables.
+- \`yggdryl_xxh3_64(val [, seed])\` & \`yggdryl_xxh3_128(val [, seed])\` — Streaming-grade 64-bit & 128-bit XXH3 hashes.
+- \`yggdryl_uuid_v7()\` & \`yggdryl_uuid_event(ts_ns, key)\` — Monotonic and deterministic event RFC 9562 UUIDv7 generators.`,
   },
   iceberg: {
     topic: "iceberg",
@@ -146,8 +221,27 @@ Yggdryl implements native Apache Iceberg v3 (\`format-version: 3\`) with 64-bit 
 
 - \`yggdryl iceberg query <uri> --where "ts_ns >= 1767225600000000000" --branch main\`
 - \`yggdryl iceberg explain <uri> --where "region = 'eu-west-1'"\` — Shows manifest & file zone-map \`PruningVerdict\`.
-- \`yggdryl iceberg delete-where <uri> "expired = true"\` — Emits v3 DeletionVectors without rewriting data files.
-- \`yggdryl iceberg branch <uri> experiment-v2\` & \`yggdryl iceberg compact <uri>\`.`,
+- \`yggdryl iceberg delete-where <uri> --where "expired = true"\` — Emits v3 DeletionVectors without rewriting data files.
+- \`yggdryl iceberg create-branch <uri> experiment-v2\` & \`yggdryl iceberg compact <uri>\`.`,
+  },
+  aws: {
+    topic: "aws",
+    title: "AWS IAM, SSO PKCE Loopback Login, S3 / S3 Tables & Bedrock/SageMaker",
+    summary: "Centralized nanosecond-TTL AwsContext, IAM CRUD + ensure-permissions, SSO login, 0-HEAD S3 & live Bedrock models",
+    body: `# AWS Cloud Integration (\`yggdryl aws\`)
+
+All AWS commands share Yggdryl's centralized nanosecond-TTL \`AwsContext\` and URI authority/query overrides (e.g. \`s3://my-profile@my-bucket/events.parquet?region=eu-central-2\`):
+
+- **IAM Identity & Least-Privilege Policy Diffing**:
+  - \`yggdryl aws iam whoami\`, \`yggdryl aws iam users list|create|get|update|delete\`, \`roles ...\`, \`policies ...\`
+  - \`yggdryl aws iam ensure-permissions\` — Previews the exact IAM policy diff first and prompts \`[y/N]\` in TTY (or pass \`--yes\`).
+- **IAM Identity Center (SSO) OIDC PKCE Login**:
+  - \`yggdryl aws sso login --start-url https://org.awsapps.com/start --sso-region us-east-1\` (launches browser & captures local loopback HTTP redirect, or pass \`--device-code\` / \`--no-browser\`).
+  - \`yggdryl aws sso status\`, \`yggdryl aws sso accounts\`, \`yggdryl aws sso roles\`, \`yggdryl aws sso assume-role --role-arn <arn>\`.
+- **Live Amazon Bedrock & SageMaker Models**:
+  - \`yggdryl aws bedrock models\`, \`yggdryl aws bedrock profiles\`, \`yggdryl aws bedrock sagemaker-endpoints\`
+  - \`yggdryl aws bedrock test\` — Invokes the cheapest available Bedrock model to verify end-to-end inference.
+  - \`yggdryl models list --provider aws\` — Displays live AWS models alongside local 3-tier models.`,
   },
   connections: {
     topic: "connections",
@@ -158,24 +252,30 @@ Yggdryl implements native Apache Iceberg v3 (\`format-version: 3\`) with 64-bit 
 Yggdryl exposes an OpenAI-compatible \`/v1\` API and an MCP \`/mcp\` server from \`yggdryl serve\`. Connect your local coding tools in one command:
 
 - \`yggdryl connections list\` — Inspect connection status across all supported harnesses.
-- \`yggdryl connections connect claude-code --set-model qwen3-coder-30b\`
-- \`yggdryl connections connect opencode\`
-- \`yggdryl connections connect cursor\`
-- \`yggdryl connections sync\` — Propagates active model & endpoint updates across all connected harnesses.
-- \`yggdryl connections remove <harness>\` — Cleanly removes Yggdryl entries without touching other providers.`,
+- \`yggdryl connections add claude-code --set-model qwen3-coder-30b\` (alias \`connect\`)
+- \`yggdryl connections add cursor\`
+- \`yggdryl connections add codex\`
+- \`yggdryl connections add opencode\`
+- \`yggdryl connections add cline\`
+- \`yggdryl connections add continue\`
+- \`yggdryl connections sync\` & \`yggdryl connections remove <harness>\`.`,
   },
   mcp: {
     topic: "mcp",
-    title: "Model Context Protocol (MCP) Server & Tools",
-    summary: "Expose Yggdryl agents, data tables, DuckDB SQL, Iceberg v3, and AI memory over MCP HTTP or stdio",
-    body: `# Model Context Protocol (MCP)
+    title: "Model Context Protocol (MCP) Server, Tools, Resources & Prompts",
+    summary: "Complete stdio & HTTP POST /mcp setup, 12 built-in MCP tools, resources, prompts, and JSON-RPC payloads",
+    body: `# Model Context Protocol (MCP) Complete Guide
 
-Yggdryl provides both HTTP (\`/mcp\`) and stdio (\`yggdryl mcp serve --stdio\`) MCP transports:
+Yggdryl provides both **stdio** (\`yggdryl mcp serve --stdio\`) and **HTTP JSON-RPC** (\`POST http://127.0.0.1:41117/mcp\` via \`yggdryl serve\`) MCP transports:
 
-- \`yggdryl mcp tools\` — Lists callable tools (SQL query, dataset read/write, Iceberg inspect, AI memory recall, agent delegation).
-- \`yggdryl mcp resources\` — Lists discoverable table, memory, and model URI resources.
-- \`yggdryl mcp call <tool> --args '{"uri":"./data.parquet"}'\` — Invokes an MCP tool directly from the CLI.
-- \`yggdryl mcp config --client cursor\` — Prints ready-to-paste client JSON configuration.`,
+- **1-Command Client Wiring**: \`yggdryl connections add claude-code|cursor|codex|opencode|cline|continue\`
+- **Manual \`mcpServers\` Snippet**: \`yggdryl mcp config --client cursor\`
+- **Inspect Capabilities**:
+  - \`yggdryl mcp tools\` — Lists all 12 native tools (\`yggdryl_sql\`, \`yggdryl_data_read\`, \`yggdryl_data_write\`, \`yggdryl_data_convert\`, \`yggdryl_uri_inspect\`, \`yggdryl_compress\`, \`yggdryl_iceberg\`, \`yggdryl_memory\`, \`yggdryl_agent\`, \`yggdryl_models\`, \`yggdryl_engine\`, \`yggdryl_system_status\`).
+  - \`yggdryl mcp resources\` — Lists discoverable table, memory, and model URI resources.
+  - \`yggdryl mcp prompts\` — Lists reusable specialist agent prompt templates.
+- **Direct CLI Tool Invocation**:
+  - \`yggdryl mcp call yggdryl_sql --args '{"query":"SELECT COUNT(*) AS n FROM '\''./events.parquet'\''"}'\``,
   },
 };
 
@@ -412,7 +512,7 @@ export async function runDocsCommand(
     );
     ctx.out.println(
       ctx.out.c.dim(
-        "\n  Read a guide: `yggdryl docs <topic>` | Build GitHub Pages: `yggdryl docs build` | Preview: `yggdryl docs serve --open`",
+        "\n  Read a guide: `yggdryl docs show <topic>` | Build GitHub Pages: `yggdryl docs build` | Preview: `yggdryl docs serve --open`",
       ),
     );
     return;
@@ -421,7 +521,7 @@ export async function runDocsCommand(
   const article = DOC_ARTICLES[normalizedTopic as DocTopic];
   if (!article) {
     throw new Error(
-      `Unknown docs topic "${topic}". Available topics: ${DOC_TOPICS.join(", ")} (or actions: build, serve)`,
+      `Unknown docs topic "${topic}". Available topics: ${DOC_TOPICS.join(", ")} (or actions: show, build, serve)`,
     );
   }
 

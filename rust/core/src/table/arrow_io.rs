@@ -41,6 +41,10 @@ pub fn sniff_table_format_from_bytes(
     raw_bytes: &[u8],
     path_hint: Option<&str>,
 ) -> Result<TableFormat> {
+    if is_zip_magic(raw_bytes) && crate::media::is_ooxml_excel_zip_bytes(raw_bytes) {
+        return Ok(TableFormat::Excel);
+    }
+
     if let Some(hint) = path_hint {
         if let Some(fmt) = TableFormat::detect_from_path(hint) {
             // Double-check binary magic override in case an extensionless or misnamed file was passed
@@ -75,6 +79,13 @@ pub fn sniff_table_format_from_bytes(
     }
     if b.len() >= 4 && &b[..4] == b"Obj\x01" {
         return Ok(TableFormat::Avro);
+    }
+    if is_zip_magic(b) {
+        let full_decomp = maybe_decompress_bytes(raw_bytes)
+            .unwrap_or(std::borrow::Cow::Borrowed(raw_bytes));
+        if crate::media::is_ooxml_excel_zip_bytes(&full_decomp) {
+            return Ok(TableFormat::Excel);
+        }
     }
 
     // Trim UTF-8 BOM + leading ASCII whitespace for text-format detection
@@ -196,13 +207,18 @@ impl GenericArrowReader {
             if let Ok(mapped) = u.read_mmap().await {
                 if !mapped.is_empty() {
                     if is_zip_magic(mapped.as_slice()) {
+                        let is_excel = crate::media::is_ooxml_excel_zip_bytes(mapped.as_slice());
                         drop(mapped);
-                        let tbl = match Table::open_uri(u).await {
-                            Ok(t) => t,
-                            Err(e) if is_not_found_error(&e) => {
-                                return Ok(Box::pin(stream::empty()))
+                        let tbl = if is_excel {
+                            Table::open_file(u, TableFormat::Excel)?
+                        } else {
+                            match Table::open_uri(u).await {
+                                Ok(t) => t,
+                                Err(e) if is_not_found_error(&e) => {
+                                    return Ok(Box::pin(stream::empty()))
+                                }
+                                Err(e) => return Err(e),
                             }
-                            Err(e) => return Err(e),
                         };
                         return match tbl.read_arrow_stream(options).await {
                             Ok(st) => Ok(st),

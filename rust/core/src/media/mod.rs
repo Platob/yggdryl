@@ -7,6 +7,8 @@
 //! magic-byte sniffing into a single zero-friction media-type abstraction used across `URI`,
 //! `CompressionCodec`, `TableFormat`, `GenericArrowReader`, `@A2A` envelopes, and `MCP` resources!
 
+pub mod charset;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
@@ -17,6 +19,10 @@ use crate::compression::{CompressionCodec, ZipUriSpec};
 use crate::error::{Error, Result};
 use crate::table::TableFormat;
 use crate::uri::{BaseURI, Scheme};
+
+pub use charset::{
+    decode_bytes_to_utf8_string, decode_text_utf8_or_cp1252, sanitize_cp1252_byte,
+};
 
 /// Comprehensive RFC 2046 / vendor IANA MIME type enumeration covering tabular storage,
 /// streaming RPC, compression & archive containers, AI model weights, configuration, web,
@@ -34,6 +40,8 @@ pub enum MimeType {
     ApplicationVndApacheParquet,
     /// `application/avro` (`.avro`)
     ApplicationAvro,
+    /// `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` (`.xlsx`, `.xlsm`)
+    ApplicationVndOpenxmlformatsSpreadsheetmlSheet,
     /// `application/vnd.apache.iceberg+json` (`iceberg://` tables & metadata)
     ApplicationVndApacheIceberg,
     /// `application/x-ndjson` (`.jsonl`, `.ndjson`, `.jsonlines`)
@@ -132,6 +140,9 @@ impl MimeType {
             Self::ApplicationVndApacheArrowStream => "application/vnd.apache.arrow.stream",
             Self::ApplicationVndApacheParquet => "application/vnd.apache.parquet",
             Self::ApplicationAvro => "application/avro",
+            Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet => {
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            }
             Self::ApplicationVndApacheIceberg => "application/vnd.apache.iceberg+json",
             Self::ApplicationXNdjson => "application/x-ndjson",
             Self::ApplicationJson => "application/json",
@@ -194,6 +205,7 @@ impl MimeType {
             Self::ApplicationVndApacheArrowStream => &["arrows"],
             Self::ApplicationVndApacheParquet => &["parquet", "pq"],
             Self::ApplicationAvro => &["avro"],
+            Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet => &["xlsx", "xlsm"],
             Self::ApplicationVndApacheIceberg => &["iceberg"],
             Self::ApplicationXNdjson => &["jsonl", "ndjson", "jsonlines"],
             Self::ApplicationJson => &["json"],
@@ -240,6 +252,7 @@ impl MimeType {
             "arrows" | "arrow_stream" => Some(Self::ApplicationVndApacheArrowStream),
             "parquet" | "pq" => Some(Self::ApplicationVndApacheParquet),
             "avro" => Some(Self::ApplicationAvro),
+            "xlsx" | "xlsm" => Some(Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet),
             "iceberg" => Some(Self::ApplicationVndApacheIceberg),
             "jsonl" | "ndjson" | "jsonlines" => Some(Self::ApplicationXNdjson),
             "json" => Some(Self::ApplicationJson),
@@ -309,6 +322,10 @@ impl MimeType {
             "application/avro" | "application/x-avro" | "application/vnd.apache.avro" => {
                 Self::ApplicationAvro
             }
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.ms-excel.sheet.macroenabled.12"
+            | "application/vnd.ms-excel"
+            | "application/xlsx" => Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet,
             "application/vnd.apache.iceberg+json" | "application/vnd.apache.iceberg" => {
                 Self::ApplicationVndApacheIceberg
             }
@@ -372,6 +389,9 @@ impl MimeType {
             return Some(Self::ApplicationXLz4);
         }
         if crate::compression::is_zip_magic(bytes) {
+            if is_ooxml_excel_zip_bytes(bytes) {
+                return Some(Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet);
+            }
             return Some(Self::ApplicationZip);
         }
         if bytes.len() >= 6 && &bytes[..6] == b"ARROW1" {
@@ -518,6 +538,7 @@ impl MimeType {
             }
             Self::ApplicationVndApacheParquet => Some(TableFormat::Parquet),
             Self::ApplicationAvro => Some(TableFormat::Avro),
+            Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet => Some(TableFormat::Excel),
             Self::ApplicationVndApacheIceberg => Some(TableFormat::Iceberg),
             Self::ApplicationVndYggdrylDram => Some(TableFormat::Dram),
             Self::ApplicationJson => Some(TableFormat::Json),
@@ -537,6 +558,27 @@ impl MimeType {
             Self::ApplicationDeflate => Some(CompressionCodec::Deflate),
             _ => None,
         }
+    }
+}
+
+/// Returns `true` if `bytes` starts with ZIP magic (`PK\x03\x04`) and contains `"xl/workbook.xml"`,
+/// disambiguating OOXML Excel workbooks (`.xlsx` / `.xlsm`) from generic `.zip` archives!
+pub fn is_ooxml_excel_zip_bytes(bytes: &[u8]) -> bool {
+    if !crate::compression::is_zip_magic(bytes) {
+        return false;
+    }
+    match zip::ZipArchive::new(std::io::Cursor::new(bytes)) {
+        Ok(mut archive) => {
+            if archive.by_name("xl/workbook.xml").is_ok() {
+                return true;
+            }
+            archive
+                .file_names()
+                .any(|n| n.trim_start_matches('/').eq_ignore_ascii_case("xl/workbook.xml"))
+        }
+        Err(_) => bytes
+            .windows(15)
+            .any(|w| w.eq_ignore_ascii_case(b"xl/workbook.xml")),
     }
 }
 
@@ -581,6 +623,7 @@ impl From<TableFormat> for MimeType {
             TableFormat::Csv => Self::TextCsv,
             TableFormat::Tsv => Self::TextTabSeparatedValues,
             TableFormat::Avro => Self::ApplicationAvro,
+            TableFormat::Excel => Self::ApplicationVndOpenxmlformatsSpreadsheetmlSheet,
         }
     }
 }
@@ -982,6 +1025,7 @@ impl MediaType<MimeType, MimeType> {
                                     | MimeType::ApplicationVndApacheArrowStream
                                     | MimeType::ApplicationVndApacheParquet
                                     | MimeType::ApplicationAvro
+                                    | MimeType::ApplicationVndOpenxmlformatsSpreadsheetmlSheet
                                     | MimeType::ApplicationXGguf
                             )
                         {
@@ -1002,6 +1046,7 @@ impl MediaType<MimeType, MimeType> {
                         | MimeType::ApplicationVndApacheArrowStream
                         | MimeType::ApplicationVndApacheParquet
                         | MimeType::ApplicationAvro
+                        | MimeType::ApplicationVndOpenxmlformatsSpreadsheetmlSheet
                         | MimeType::ApplicationXGguf
                 )
             {

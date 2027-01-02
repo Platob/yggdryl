@@ -26,6 +26,8 @@ describe("Yggdryl CLI program structure & root flags", () => {
       "chat",
       "tui",
       "agents",
+      "fs",
+      "table",
       "data",
       "sql",
       "iceberg",
@@ -79,10 +81,13 @@ describe("Yggdryl CLI program structure & root flags", () => {
     expect(h.stdout).toContain("Managed Models & 3-Tier Engine:");
   });
 
-  it("renders detailed subcommand --help for models, data, iceberg, and agents", async () => {
+  it("renders detailed subcommand --help for models, fs, table, data, aws, iceberg, and agents", async () => {
     for (const [group, expectedSub] of [
       ["models", "recommend"],
+      ["fs", "hash"],
+      ["table", "compact"],
       ["data", "convert"],
+      ["aws", "bedrock"],
       ["iceberg", "delete-where"],
       ["agents", "delegate"],
     ] as const) {

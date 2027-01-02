@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { beforeAll, describe, expect, it } from "vitest";
 import {
   BrowserWasmExecutionError,
@@ -6,9 +8,14 @@ import {
   YggdrylBrowserWasm,
   loadYggdrylBrowserWasm,
 } from "../src/browser.js";
+import {
+  UniversalWasmExecutionError,
+  YggdrylUniversalWasmCore,
+  loadYggdrylUniversalWasm,
+} from "../src/universal-core.js";
 import { resolveWasmBinaryPath } from "../src/index.js";
 
-describe("@yggdryl/wasm/browser Isomorphic Browser Runtime & Virtual Table FS", () => {
+describe("@yggdryl/wasm/browser & @yggdryl/wasm/universal Pure Universal Runtime", () => {
   let wasm: YggdrylBrowserWasm;
 
   beforeAll(async () => {
@@ -16,6 +23,25 @@ describe("@yggdryl/wasm/browser Isomorphic Browser Runtime & Virtual Table FS", 
     wasm = await loadYggdrylBrowserWasm(wasmBytes, {
       hardwarePreset: "rtx4090_workstation",
     });
+  });
+
+  it("enforces zero node:*, Buffer, or process references in universal-core.ts, browser.ts, and wasi-shim.ts", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    for (const rel of ["../src/universal-core.ts", "../src/browser.ts", "../src/wasi-shim.ts"]) {
+      const raw = readFileSync(path.resolve(here, rel), "utf8");
+      const codeOnly = raw
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "");
+      expect(codeOnly).not.toMatch(/from\s+["']node:/);
+      expect(codeOnly).not.toMatch(/\bBuffer\b/);
+      expect(codeOnly).not.toMatch(/\bprocess\b/);
+    }
+
+    const wasmBytes = readFileSync(resolveWasmBinaryPath());
+    const uCore = await loadYggdrylUniversalWasm(wasmBytes);
+    expect(uCore).toBeInstanceOf(YggdrylUniversalWasmCore);
+    expect(uCore.abiVersion()).toBe(1);
+    expect(BrowserWasmExecutionError).toBe(UniversalWasmExecutionError);
   });
 
   it("switches simulated 3-tier hardware presets and rejects unknown preset IDs", () => {

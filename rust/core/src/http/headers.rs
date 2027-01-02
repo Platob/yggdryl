@@ -1,7 +1,9 @@
-//! RFC 9110 Case-Insensitive Multi-Value `HttpHeaders` with `MediaType`, `CompressionCodec`,
+//! Generalized RFC 9110 Case-Insensitive Multi-Value `Headers` (`HttpHeaders` alias)
+//! with `< 65 KB` (`MAX_METADATA_BYTES`) deterministic metadata compaction for HTTP, AWS S3,
+//! Apache Arrow IPC, Parquet, Avro, and Iceberg v3, plus `MediaType`, `CompressionCodec`,
 //! `Content-Range`, `Retry-After` (64-bit nanosecond), `RateLimitInfo`, and secret-redacting `Debug`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use chrono::DateTime;
@@ -11,6 +13,68 @@ use crate::compression::CompressionCodec;
 use crate::media::{MediaType, MimeType};
 
 type DefaultMediaType = MediaType<MimeType, MimeType>;
+
+/// Strict `< 65 KB` metadata byte ceiling (`65,000` bytes, safely below `65,536` / `u16::MAX`)
+/// shared across HTTP headers, Apache Arrow `Schema::metadata()`, Parquet `KeyValue` footers,
+/// Avro headers, Iceberg v3 properties, and S3 Tables metadata blocks.
+pub const MAX_METADATA_BYTES: usize = 65_000;
+
+/// Strict `<= 2,000` byte ceiling for AWS S3 `x-amz-meta-*` user-defined object metadata headers
+/// (safely below AWS S3's hard `2,048`-byte user metadata limit).
+pub const MAX_S3_USER_META_BYTES: usize = 2_000;
+
+/// Truncation marker appended when compacting oversized metadata values.
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
+
+/// Zero-allocation canonical header and Yggdryl I/O / statistics metadata key constants.
+pub mod header_keys {
+    // -------------------------------------------------------------------------
+    // Standard HTTP & AWS Cloud Wire Keys
+    // -------------------------------------------------------------------------
+    pub const CONTENT_TYPE: &str = "content-type";
+    pub const CONTENT_LENGTH: &str = "content-length";
+    pub const CONTENT_ENCODING: &str = "content-encoding";
+    pub const ACCEPT_ENCODING: &str = "accept-encoding";
+    pub const CONTENT_RANGE: &str = "content-range";
+    pub const RANGE: &str = "range";
+    pub const ACCEPT_RANGES: &str = "accept-ranges";
+    pub const ETAG: &str = "etag";
+    pub const IF_MATCH: &str = "if-match";
+    pub const IF_NONE_MATCH: &str = "if-none-match";
+    pub const LAST_MODIFIED: &str = "last-modified";
+    pub const CACHE_CONTROL: &str = "cache-control";
+    pub const RETRY_AFTER: &str = "retry-after";
+    pub const LOCATION: &str = "location";
+    pub const AUTHORIZATION: &str = "authorization";
+    pub const COOKIE: &str = "cookie";
+    pub const SET_COOKIE: &str = "set-cookie";
+    pub const USER_AGENT: &str = "user-agent";
+    pub const X_AMZ_DATE: &str = "x-amz-date";
+    pub const X_AMZ_CONTENT_SHA256: &str = "x-amz-content-sha256";
+    pub const X_AMZ_SECURITY_TOKEN: &str = "x-amz-security-token";
+    pub const X_AMZ_BUCKET_REGION: &str = "x-amz-bucket-region";
+    pub const X_AMZ_REQUEST_ID: &str = "x-amz-request-id";
+    pub const X_AMZ_META_PREFIX: &str = "x-amz-meta-";
+
+    // -------------------------------------------------------------------------
+    // Yggdryl I/O, Table, Expression, Engine, Model & Agent Metadata Keys
+    // -------------------------------------------------------------------------
+    pub const YGGDRYL_PREFIX: &str = "x-yggdryl-";
+    pub const META_URI: &str = "yggdryl.uri";
+    pub const META_SCHEME: &str = "yggdryl.scheme";
+    pub const META_FORMAT: &str = "yggdryl.format";
+    pub const META_MEDIA_TYPE: &str = "yggdryl.media_type";
+    pub const META_ROWS: &str = "yggdryl.stats.row_count";
+    pub const META_BATCHES: &str = "yggdryl.stats.batch_count";
+    pub const META_BYTES: &str = "yggdryl.bytes";
+    pub const META_XXH3_64: &str = "yggdryl.xxh3_64";
+    pub const META_UUID_V7: &str = "yggdryl.uuid_v7";
+    pub const META_UPDATED_AT_NS: &str = "yggdryl.updated_at_ns";
+    pub const META_EXPR_SQL: &str = "yggdryl.expr.sql";
+    pub const META_ENGINE: &str = "yggdryl.engine";
+    pub const META_MODEL_ID: &str = "yggdryl.model_id";
+    pub const META_AGENT_ID: &str = "yggdryl.agent_id";
+}
 
 /// Parsed HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,24 +149,29 @@ struct HeaderEntry {
     value: String,
 }
 
-/// RFC 9110 case-insensitive, order-preserving, multi-value HTTP header collection.
+/// Generalized RFC 9110 case-insensitive, order-preserving, multi-value header and metadata
+/// collection shared across HTTP sessions, `BaseURI::headers()`, Apache Arrow IPC streams,
+/// Parquet/Avro/Iceberg v3 schemas, and AWS S3 object metadata (`< 65 KB` compacted).
 ///
 /// Automatically redacts sensitive credentials (`Authorization`, `Cookie`, `Set-Cookie`,
 /// `X-Amz-Security-Token`, `X-Api-Key`, `Proxy-Authorization`) in `fmt::Debug`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HttpHeaders {
+pub struct Headers {
     entries: Vec<HeaderEntry>,
 }
 
-impl HttpHeaders {
-    /// Creates an empty `HttpHeaders` map.
+/// Source-compatible alias preserving 100% compatibility with existing HTTP callers.
+pub type HttpHeaders = Headers;
+
+impl Headers {
+    /// Creates an empty `Headers` map.
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
     }
 
-    /// Builds `HttpHeaders` from an iterator of `(name, value)` pairs (appending duplicates).
+    /// Builds `Headers` from an iterator of `(name, value)` pairs (appending duplicates).
     pub fn from_pairs<I, K, V>(iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -182,7 +251,7 @@ impl HttpHeaders {
     }
 
     /// Merges default headers from `defaults` for any header keys not already set on `self`.
-    pub fn merge_defaults(&mut self, defaults: &HttpHeaders) {
+    pub fn merge_defaults(&mut self, defaults: &Headers) {
         for (k, v) in defaults.iter() {
             if !self.contains(k) {
                 self.insert(k, v);
@@ -225,10 +294,10 @@ impl HttpHeaders {
 
     /// Strips sensitive authentication & cookie headers when following a cross-origin redirect.
     pub fn strip_sensitive_for_cross_origin(&mut self) {
-        self.remove("authorization");
+        self.remove(header_keys::AUTHORIZATION);
         self.remove("proxy-authorization");
-        self.remove("cookie");
-        self.remove("x-amz-security-token");
+        self.remove(header_keys::COOKIE);
+        self.remove(header_keys::X_AMZ_SECURITY_TOKEN);
         self.remove("x-api-key");
     }
 
@@ -261,17 +330,342 @@ impl HttpHeaders {
     }
 
     // -------------------------------------------------------------------------
+    // Yggdryl Metadata Helpers & `< 65 KB` Deterministic Compaction
+    // -------------------------------------------------------------------------
+
+    /// Sets a Yggdryl metadata attribute, normalizing `short_key` (e.g. `"model_id"`,
+    /// `"yggdryl.model_id"`, or `"x-yggdryl-model_id"`) to canonical `"yggdryl.<key>"`.
+    pub fn set_yggdryl_meta(&mut self, short_key: &str, value: impl Into<String>) {
+        let bare = normalize_yggdryl_short_key(short_key);
+        if bare.is_empty() {
+            return;
+        }
+        let dashed = bare.replace('.', "-");
+        self.remove(&format!("{}{bare}", header_keys::YGGDRYL_PREFIX));
+        self.remove(&format!("{}{dashed}", header_keys::YGGDRYL_PREFIX));
+        self.remove(&format!("{}yggdryl-{bare}", header_keys::X_AMZ_META_PREFIX));
+        self.remove(&format!(
+            "{}yggdryl-{dashed}",
+            header_keys::X_AMZ_META_PREFIX
+        ));
+        self.insert(format!("yggdryl.{bare}"), value);
+    }
+
+    /// Looks up a Yggdryl metadata attribute across canonical `"yggdryl.<key>"`, HTTP wire
+    /// `"x-yggdryl-<key>"`, S3 object metadata `"x-amz-meta-yggdryl-<key>"`, and bare `<key>`.
+    pub fn get_yggdryl_meta(&self, short_key: &str) -> Option<&str> {
+        let bare = normalize_yggdryl_short_key(short_key);
+        if bare.is_empty() {
+            return None;
+        }
+        let dashed = bare.replace('.', "-");
+        let dotted = bare.replace('-', ".");
+        self.get(&format!("yggdryl.{bare}"))
+            .or_else(|| self.get(&format!("yggdryl.{dotted}")))
+            .or_else(|| self.get(&format!("{}{bare}", header_keys::YGGDRYL_PREFIX)))
+            .or_else(|| self.get(&format!("{}{dashed}", header_keys::YGGDRYL_PREFIX)))
+            .or_else(|| self.get(&format!("{}yggdryl-{bare}", header_keys::X_AMZ_META_PREFIX)))
+            .or_else(|| {
+                self.get(&format!(
+                    "{}yggdryl-{dashed}",
+                    header_keys::X_AMZ_META_PREFIX
+                ))
+            })
+            .or_else(|| self.get(&bare))
+            .or_else(|| self.get(short_key))
+    }
+
+    /// Emits HTTP-safe wire header `(name, value)` pairs compacted to `MAX_METADATA_BYTES`,
+    /// translating `"yggdryl.<key>"` metadata keys into `"x-yggdryl-<key>"` HTTP headers.
+    pub fn to_http_wire_headers(&self) -> Vec<(String, String)> {
+        let mut compacted = self.clone();
+        compacted.compact_to_max_bytes(MAX_METADATA_BYTES);
+        let mut out = Vec::with_capacity(compacted.entries.len());
+        for e in &compacted.entries {
+            let wire_name = if let Some(rest) = e.lower_name.strip_prefix("yggdryl.") {
+                format!("{}{}", header_keys::YGGDRYL_PREFIX, sanitize_http_tchar(rest))
+            } else if e.lower_name.contains(':') {
+                // Non-HTTP metadata keys like `ARROW:extension:name` become `x-yggdryl-arrow-...` on HTTP wire
+                format!(
+                    "{}{}",
+                    header_keys::YGGDRYL_PREFIX,
+                    sanitize_http_tchar(&e.lower_name)
+                )
+            } else {
+                sanitize_http_tchar(&e.lower_name)
+            };
+            if !wire_name.is_empty() {
+                out.push((wire_name, sanitize_ascii_header_value(&e.value)));
+            }
+        }
+        out
+    }
+
+    /// Total serialized `key.len() + value.len()` byte footprint across all entries.
+    pub fn serialized_byte_size(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|e| e.original_name.len() + e.value.len())
+            .sum()
+    }
+
+    /// Deterministically compacts total `key + value` byte size to `<= max_bytes`
+    /// (typically [`MAX_METADATA_BYTES`] = `65,000` bytes):
+    ///
+    /// 1. Preserves core structural keys (`content-type`, `content-length`, `etag`,
+    ///    `yggdryl.uri`, `yggdryl.format`, `yggdryl.xxh3_64`, `yggdryl.uuid_v7`,
+    ///    `yggdryl.updated_at_ns`, `yggdryl.stats.row_count`, `yggdryl.model_id`,
+    ///    `yggdryl.agent_id`, `ARROW:extension:*`).
+    /// 2. Truncates oversized values (such as huge `yggdryl.expr.json`, long SQL strings, or wide
+    ///    min/max string column stats) at UTF-8 char boundaries with `"...[truncated]"`, then
+    ///    drops lowest-priority bulky custom keys deterministically until `serialized_byte_size() <= max_bytes`.
+    pub fn compact_to_max_bytes(&mut self, max_bytes: usize) {
+        let mut cur_size = self.serialized_byte_size();
+        if cur_size <= max_bytes {
+            return;
+        }
+        if max_bytes == 0 {
+            self.entries.clear();
+            return;
+        }
+
+        // Phase 1: Deterministically truncate oversized non-core values (lowest priority & largest value first).
+        for cap in [(max_bytes / 4).max(512), 1024, 256, 96] {
+            if cur_size <= max_bytes {
+                return;
+            }
+            let mut order: Vec<usize> = (0..self.entries.len())
+                .filter(|&i| {
+                    metadata_key_priority(&self.entries[i].lower_name) < 3
+                        && self.entries[i].value.len() > cap
+                })
+                .collect();
+            order.sort_by(|&a, &b| {
+                let pa = metadata_key_priority(&self.entries[a].lower_name);
+                let pb = metadata_key_priority(&self.entries[b].lower_name);
+                pa.cmp(&pb)
+                    .then_with(|| self.entries[b].value.len().cmp(&self.entries[a].value.len()))
+                    .then_with(|| self.entries[b].lower_name.cmp(&self.entries[a].lower_name))
+            });
+
+            for idx in order {
+                if cur_size <= max_bytes {
+                    return;
+                }
+                let old_len = self.entries[idx].value.len();
+                let excess = cur_size - max_bytes;
+                // Only truncate as much as needed (bounded below by `cap`) when a single bulky value is the culprit!
+                let target_len = old_len.saturating_sub(excess).max(cap).min(old_len);
+                let truncated = truncate_utf8_with_suffix(&self.entries[idx].value, target_len);
+                if truncated.len() < old_len {
+                    cur_size -= old_len - truncated.len();
+                    self.entries[idx].value = truncated;
+                }
+            }
+        }
+
+        // Phase 2: Drop lowest-priority non-core keys (largest byte size first, reverse key tie-breaker).
+        while cur_size > max_bytes {
+            let candidate = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| metadata_key_priority(&e.lower_name) < 3)
+                .min_by(|(ia, ea), (ib, eb)| {
+                    let pa = metadata_key_priority(&ea.lower_name);
+                    let pb = metadata_key_priority(&eb.lower_name);
+                    let sa = ea.original_name.len() + ea.value.len();
+                    let sb = eb.original_name.len() + eb.value.len();
+                    pa.cmp(&pb)
+                        .then_with(|| sb.cmp(&sa))
+                        .then_with(|| eb.lower_name.cmp(&ea.lower_name))
+                        .then_with(|| ib.cmp(ia))
+                })
+                .map(|(idx, _)| idx);
+
+            if let Some(drop_idx) = candidate {
+                let removed = self.entries.remove(drop_idx);
+                cur_size = cur_size.saturating_sub(removed.original_name.len() + removed.value.len());
+            } else {
+                break;
+            }
+        }
+
+        if cur_size <= max_bytes {
+            return;
+        }
+
+        // Phase 3: Pathological fallback when core structural keys alone exceed `max_bytes`
+        // (e.g. tiny `max_bytes` budget or multi-kilobyte URI): truncate largest core values first.
+        let core_count = self.entries.len().max(1);
+        let fair_val_share = (max_bytes / core_count).max(TRUNCATED_SUFFIX.len() + 8);
+        let mut core_order: Vec<usize> = (0..self.entries.len()).collect();
+        core_order.sort_by(|&a, &b| {
+            self.entries[b]
+                .value
+                .len()
+                .cmp(&self.entries[a].value.len())
+                .then_with(|| self.entries[b].lower_name.cmp(&self.entries[a].lower_name))
+        });
+        for idx in core_order {
+            if cur_size <= max_bytes {
+                return;
+            }
+            let old_len = self.entries[idx].value.len();
+            if old_len == 0 {
+                continue;
+            }
+            let excess = cur_size - max_bytes;
+            let target_len = old_len.saturating_sub(excess).min(fair_val_share);
+            let truncated = truncate_utf8_with_suffix(&self.entries[idx].value, target_len);
+            if truncated.len() < old_len {
+                cur_size -= old_len - truncated.len();
+                self.entries[idx].value = truncated;
+            }
+        }
+
+        // Final guard if key names alone still exceed an ultra-tiny `max_bytes`.
+        while cur_size > max_bytes && !self.entries.is_empty() {
+            if let Some(removed) = self.entries.pop() {
+                cur_size = cur_size.saturating_sub(removed.original_name.len() + removed.value.len());
+            }
+        }
+    }
+
+    /// Standalone helper compacting an Apache Arrow / Parquet / Iceberg metadata map
+    /// (`&HashMap<String, String>` or `&arrow_schema::Metadata`) deterministically to `<= max_bytes`.
+    pub fn compact_arrow_metadata_map<'a, I>(meta: I, max_bytes: usize) -> HashMap<String, String>
+    where
+        I: IntoIterator<Item = (&'a String, &'a String)>,
+    {
+        let pairs: Vec<(&'a String, &'a String)> = meta.into_iter().collect();
+        let total: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+        if total <= max_bytes {
+            return pairs
+                .into_iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+        }
+        let mut hdrs = Self::from_arrow_metadata(pairs);
+        hdrs.compact_to_max_bytes(max_bytes);
+        let mut out = HashMap::with_capacity(hdrs.len());
+        for (k, v) in hdrs.iter() {
+            out.insert(k.to_string(), v.to_string());
+        }
+        out
+    }
+
+    /// Constructs `Headers` from an Apache Arrow `Schema::metadata()` map in deterministic sorted key order,
+    /// preserving original key casing (e.g. `ARROW:extension:name`, `yggdryl.model_id`).
+    pub fn from_arrow_metadata<'a, I>(meta: I) -> Self
+    where
+        I: IntoIterator<Item = (&'a String, &'a String)>,
+    {
+        let mut pairs: Vec<(&'a String, &'a String)> = meta.into_iter().collect();
+        pairs.sort_by_key(|(ka, _)| *ka);
+        let mut hdrs = Self::new();
+        for (k, v) in pairs {
+            hdrs.insert(k.as_str(), v.as_str());
+        }
+        hdrs
+    }
+
+    /// Exports `Headers` into an Apache Arrow `Schema::metadata()` `HashMap<String, String>`
+    /// strictly bounded to `<= max_bytes` total `key + value` bytes.
+    pub fn to_arrow_metadata_bounded(&self, max_bytes: usize) -> HashMap<String, String> {
+        let mut merged: HashMap<String, String> = HashMap::with_capacity(self.entries.len());
+        let mut key_case: HashMap<String, String> = HashMap::with_capacity(self.entries.len());
+        for e in &self.entries {
+            if is_sensitive_header(&e.lower_name) {
+                continue;
+            }
+            let canonical_key = key_case
+                .entry(e.lower_name.clone())
+                .or_insert_with(|| e.original_name.clone())
+                .clone();
+            if let Some(existing) = merged.get_mut(&canonical_key) {
+                existing.push_str(", ");
+                existing.push_str(&e.value);
+            } else {
+                merged.insert(canonical_key, e.value.clone());
+            }
+        }
+        Self::compact_arrow_metadata_map(&merged, max_bytes)
+    }
+
+    /// Emits ASCII-safe AWS S3 `x-amz-meta-*` request headers strictly bounded to
+    /// `<= MAX_S3_USER_META_BYTES` (`2,000` bytes), prioritizing core Yggdryl metadata keys
+    /// and excluding sensitive or standard HTTP transport headers.
+    pub fn to_s3_amz_meta_headers(&self) -> Vec<(String, String)> {
+        let mut candidates: Vec<(u8, String, String)> = Vec::new();
+        for e in &self.entries {
+            if is_sensitive_header(&e.lower_name) || is_standard_transport_header(&e.lower_name) {
+                continue;
+            }
+            let suffix = if let Some(rest) = e.lower_name.strip_prefix(header_keys::X_AMZ_META_PREFIX) {
+                sanitize_http_tchar(rest)
+            } else if let Some(rest) = e.lower_name.strip_prefix("yggdryl.") {
+                format!("yggdryl-{}", sanitize_http_tchar(rest))
+            } else if let Some(rest) = e.lower_name.strip_prefix(header_keys::YGGDRYL_PREFIX) {
+                format!("yggdryl-{}", sanitize_http_tchar(rest))
+            } else {
+                sanitize_http_tchar(&e.lower_name)
+            };
+            if suffix.is_empty() {
+                continue;
+            }
+            let amz_key = format!("{}{suffix}", header_keys::X_AMZ_META_PREFIX);
+            let ascii_val = sanitize_ascii_header_value(&e.value);
+            let prio = metadata_key_priority(&e.lower_name);
+            if let Some(existing) = candidates.iter_mut().find(|(_, k, _)| k == &amz_key) {
+                existing.2 = ascii_val;
+            } else {
+                candidates.push((prio, amz_key, ascii_val));
+            }
+        }
+
+        // Highest priority first, then smaller entries first, then deterministic key order.
+        candidates.sort_by(|(pa, ka, va), (pb, kb, vb)| {
+            pb.cmp(pa)
+                .then_with(|| (ka.len() + va.len()).cmp(&(kb.len() + vb.len())))
+                .then_with(|| ka.cmp(kb))
+        });
+
+        let mut out = Vec::new();
+        let mut used_bytes = 0usize;
+        for (_prio, key, val) in candidates {
+            if key.len() >= MAX_S3_USER_META_BYTES.saturating_sub(used_bytes) {
+                continue;
+            }
+            let remaining_for_val = MAX_S3_USER_META_BYTES - used_bytes - key.len();
+            let final_val = if val.len() <= remaining_for_val {
+                val
+            } else if remaining_for_val > TRUNCATED_SUFFIX.len() + 8 {
+                truncate_utf8_with_suffix(&val, remaining_for_val)
+            } else {
+                continue;
+            };
+            used_bytes += key.len() + final_val.len();
+            out.push((key, final_val));
+            if used_bytes >= MAX_S3_USER_META_BYTES {
+                break;
+            }
+        }
+        out
+    }
+
+    // -------------------------------------------------------------------------
     // Generic Project Integrations (`MediaType`, `CompressionCodec`, Timestamps)
     // -------------------------------------------------------------------------
 
     /// Raw `Content-Type` header value, if present.
     pub fn content_type(&self) -> Option<&str> {
-        self.get("content-type")
+        self.get(header_keys::CONTENT_TYPE)
     }
 
     /// Raw `Content-Encoding` header value, if present.
     pub fn content_encoding(&self) -> Option<&str> {
-        self.get("content-encoding")
+        self.get(header_keys::CONTENT_ENCODING)
     }
 
     /// Parses `Content-Type` + `Content-Encoding` directly into Yggdryl's [`DefaultMediaType`]
@@ -294,9 +688,9 @@ impl HttpHeaders {
 
     /// Sets `Content-Type` (and `Content-Encoding` if compressed) from a [`DefaultMediaType`].
     pub fn set_media_type(&mut self, media: &DefaultMediaType) {
-        self.insert("content-type", media.to_content_type_header());
+        self.insert(header_keys::CONTENT_TYPE, media.to_content_type_header());
         if let Some(ce) = media.to_content_encoding_header() {
-            self.insert("content-encoding", ce);
+            self.insert(header_keys::CONTENT_ENCODING, ce);
         }
     }
 
@@ -332,45 +726,48 @@ impl HttpHeaders {
 
     /// Parsed `Content-Length` in bytes, if valid.
     pub fn content_length(&self) -> Option<u64> {
-        self.get("content-length")?.trim().parse::<u64>().ok()
+        self.get(header_keys::CONTENT_LENGTH)?
+            .trim()
+            .parse::<u64>()
+            .ok()
     }
 
     /// Parsed `ETag` value, if present.
     pub fn etag(&self) -> Option<&str> {
-        self.get("etag")
+        self.get(header_keys::ETAG)
     }
 
     /// Redirect `Location` header value, if present.
     pub fn location(&self) -> Option<&str> {
-        self.get("location")
+        self.get(header_keys::LOCATION)
     }
 
     /// AWS `x-amz-bucket-region` discovery header returned by S3 on `HEAD`/`GET`/`301`/`400`.
     pub fn amz_bucket_region(&self) -> Option<&str> {
-        self.get("x-amz-bucket-region")
+        self.get(header_keys::X_AMZ_BUCKET_REGION)
     }
 
     /// Returns `true` if `Accept-Ranges: bytes` is advertised.
     pub fn accepts_byte_ranges(&self) -> bool {
-        self.get("accept-ranges")
+        self.get(header_keys::ACCEPT_RANGES)
             .map(|v| v.to_ascii_lowercase().contains("bytes"))
             .unwrap_or(false)
     }
 
     /// Parses `Content-Range` into [`ContentRange`], if present.
     pub fn content_range(&self) -> Option<ContentRange> {
-        ContentRange::parse(self.get("content-range")?)
+        ContentRange::parse(self.get(header_keys::CONTENT_RANGE)?)
     }
 
     /// Parses `Last-Modified` RFC 7231 / RFC 2822 HTTP-date into 64-bit UTC nanoseconds.
     pub fn last_modified_ns(&self) -> Option<i64> {
-        parse_http_date_ns(self.get("last-modified")?)
+        parse_http_date_ns(self.get(header_keys::LAST_MODIFIED)?)
     }
 
     /// Parses `Retry-After` (delta-seconds OR RFC 7231 HTTP-date) into a relative delay in
     /// 64-bit nanoseconds from `now_ns`.
     pub fn retry_after_delay_ns(&self, now_ns: i64) -> Option<i64> {
-        let raw = self.get("retry-after")?;
+        let raw = self.get(header_keys::RETRY_AFTER)?;
         parse_retry_after_delay_ns(raw, now_ns)
     }
 
@@ -408,7 +805,7 @@ impl HttpHeaders {
 
     /// Parses `Cache-Control: max-age=<secs>` into 64-bit nanoseconds, if cacheable.
     pub fn cache_max_age_ns(&self) -> Option<i64> {
-        let cc = self.get("cache-control")?;
+        let cc = self.get(header_keys::CACHE_CONTROL)?;
         let lower = cc.to_ascii_lowercase();
         if lower.contains("no-store") {
             return Some(0);
@@ -447,7 +844,7 @@ impl HttpHeaders {
         map
     }
 
-    /// Builds `HttpHeaders` from a `reqwest::header::HeaderMap` on native targets.
+    /// Builds `Headers` from a `reqwest::header::HeaderMap` on native targets.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn from_reqwest_header_map(map: &reqwest::header::HeaderMap) -> Self {
         let mut out = Self::new();
@@ -460,7 +857,16 @@ impl HttpHeaders {
     }
 }
 
-impl fmt::Debug for HttpHeaders {
+/// Standalone helper compacting an Apache Arrow / Parquet / Iceberg metadata map
+/// (`&HashMap<String, String>` or `&arrow_schema::Metadata`) deterministically to `<= max_bytes`.
+pub fn compact_arrow_metadata_map<'a, I>(meta: I, max_bytes: usize) -> HashMap<String, String>
+where
+    I: IntoIterator<Item = (&'a String, &'a String)>,
+{
+    Headers::compact_arrow_metadata_map(meta, max_bytes)
+}
+
+impl fmt::Debug for Headers {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut map = f.debug_map();
         for e in &self.entries {
@@ -486,10 +892,123 @@ fn is_sensitive_header(lower_name: &str) -> bool {
     )
 }
 
+fn is_standard_transport_header(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "content-type"
+            | "content-length"
+            | "content-encoding"
+            | "accept-encoding"
+            | "accept"
+            | "content-range"
+            | "range"
+            | "accept-ranges"
+            | "etag"
+            | "if-match"
+            | "if-none-match"
+            | "last-modified"
+            | "cache-control"
+            | "retry-after"
+            | "location"
+            | "user-agent"
+            | "host"
+            | "connection"
+            | "transfer-encoding"
+            | "date"
+            | "server"
+            | "x-amz-date"
+            | "x-amz-content-sha256"
+            | "x-amz-bucket-region"
+            | "x-amz-request-id"
+    )
+}
+
+/// Priority score (`3` = core structural, `2` = secondary standard/Yggdryl, `1` = verbose SQL/stats, `0` = custom).
+fn metadata_key_priority(lower_name: &str) -> u8 {
+    if lower_name.starts_with("arrow:extension:") {
+        return 3;
+    }
+    match lower_name {
+        "content-type"
+        | "content-length"
+        | "etag"
+        | "yggdryl.uri"
+        | "x-yggdryl-uri"
+        | "yggdryl.format"
+        | "x-yggdryl-format"
+        | "yggdryl.xxh3_64"
+        | "x-yggdryl-xxh3_64"
+        | "yggdryl.uuid_v7"
+        | "x-yggdryl-uuid_v7"
+        | "yggdryl.updated_at_ns"
+        | "x-yggdryl-updated_at_ns"
+        | "yggdryl.stats.row_count"
+        | "x-yggdryl-stats-row_count"
+        | "x-yggdryl-stats.row_count"
+        | "yggdryl.model_id"
+        | "x-yggdryl-model_id"
+        | "yggdryl.agent_id"
+        | "x-yggdryl-agent_id" => 3,
+        "content-encoding"
+        | "content-range"
+        | "last-modified"
+        | "cache-control"
+        | "location"
+        | "yggdryl.scheme"
+        | "x-yggdryl-scheme"
+        | "yggdryl.media_type"
+        | "x-yggdryl-media_type"
+        | "yggdryl.bytes"
+        | "x-yggdryl-bytes"
+        | "yggdryl.stats.batch_count"
+        | "x-yggdryl-stats-batch_count"
+        | "yggdryl.engine"
+        | "x-yggdryl-engine" => 2,
+        _ if lower_name.starts_with("iceberg.") || lower_name.starts_with("arrow:") => 2,
+        _ if lower_name.starts_with("yggdryl.")
+            || lower_name.starts_with(header_keys::YGGDRYL_PREFIX)
+            || lower_name.starts_with("x-amz-meta-yggdryl-") =>
+        {
+            1
+        }
+        _ => 0,
+    }
+}
+
+fn normalize_yggdryl_short_key(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    let stripped = trimmed
+        .strip_prefix("x-amz-meta-yggdryl-")
+        .or_else(|| trimmed.strip_prefix("x-amz-meta-yggdryl."))
+        .or_else(|| trimmed.strip_prefix(header_keys::YGGDRYL_PREFIX))
+        .or_else(|| trimmed.strip_prefix("yggdryl."))
+        .unwrap_or(&trimmed);
+    stripped.trim_matches(|c: char| c.is_control() || c == ':').to_string()
+}
+
+fn truncate_utf8_with_suffix(value: &str, max_len: usize) -> String {
+    if value.len() <= max_len {
+        return value.to_string();
+    }
+    if max_len <= TRUNCATED_SUFFIX.len() {
+        let mut cut = max_len;
+        while cut > 0 && !value.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return value[..cut].to_string();
+    }
+    let mut keep = max_len - TRUNCATED_SUFFIX.len();
+    while keep > 0 && !value.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{TRUNCATED_SUFFIX}", &value[..keep])
+}
+
 fn sanitize_header_token(raw: String) -> String {
     raw.trim()
+        .trim_matches(':')
         .chars()
-        .filter(|c| !c.is_control() && *c != ':')
+        .filter(|c| !c.is_control())
         .collect()
 }
 
@@ -497,6 +1016,30 @@ fn sanitize_header_value(raw: String) -> String {
     raw.trim()
         .chars()
         .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .collect()
+}
+
+fn sanitize_http_tchar(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            let lower = c.to_ascii_lowercase();
+            if lower.is_ascii_alphanumeric() || matches!(lower, '-' | '_' | '.') {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn sanitize_ascii_header_value(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+        .map(|c| if c.is_ascii() && !c.is_ascii_control() { c } else { '?' })
         .collect()
 }
 

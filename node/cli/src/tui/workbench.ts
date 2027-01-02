@@ -22,7 +22,7 @@ export const WORKBENCH_SECTIONS: readonly WorkbenchSection[] = [
   {
     id: 2,
     shortTitle: "Models & Placement",
-    hint: "Explore 3-tier residency with `/models`, `/recommend`, `/plan <model>`, `/load <model>`.",
+    hint: "Explore 3-tier & AWS models with `/models --provider aws`, `/recommend`, `/plan <model>`, `/load <model>`.",
   },
   {
     id: 3,
@@ -32,7 +32,7 @@ export const WORKBENCH_SECTIONS: readonly WorkbenchSection[] = [
   {
     id: 4,
     shortTitle: "Data, SQL & Iceberg",
-    hint: "Query datasets with `/sql <SELECT ...>`, `/data read <uri>`, `/iceberg query <uri>`.",
+    hint: "Query datasets with `/sql <SELECT ...>`, `/table read <uri>`, `/fs stat <uri>`, `/iceberg query <uri>`.",
   },
   {
     id: 5,
@@ -42,7 +42,7 @@ export const WORKBENCH_SECTIONS: readonly WorkbenchSection[] = [
   {
     id: 6,
     shortTitle: "Connections & Cloud",
-    hint: "Manage coding harnesses & cloud with `/connections`, `/hf status`, `/aws status`, `/mcp tools`.",
+    hint: "Manage harnesses & cloud with `/connections`, `/aws iam|sso|bedrock`, `/hf status`, `/mcp tools`.",
   },
 ] as const;
 
@@ -66,6 +66,8 @@ export const WORKBENCH_SLASH_COMMANDS = [
   "/agents",
   "/agent",
   "/tree",
+  "/fs",
+  "/table",
   "/data",
   "/sql",
   "/iceberg",
@@ -159,15 +161,21 @@ export function completeWorkbenchInput(line: string): [string[], string] {
   } else if (cmd === "/goal") {
     candidates = ["balanced", "low_latency", "low_cost", "max_quality"];
   } else if (cmd === "/connections") {
-    candidates = ["list", "connect", "sync", "remove", ...SUPPORTED_HARNESSES];
+    candidates = ["list", "add", "connect", "sync", "remove", ...SUPPORTED_HARNESSES];
+  } else if (cmd === "/fs") {
+    candidates = ["ls", "glob", "cat", "put", "cp", "mv", "rm", "stat", "hash", "compress", "decompress", "zip"];
+  } else if (cmd === "/table") {
+    candidates = ["read", "head", "write", "convert", "schema", "stats", "compact"];
   } else if (cmd === "/data") {
     candidates = ["read", "write", "convert", "schema", "stats", "ls", "glob", "compress", "decompress", "zip"];
+  } else if (cmd === "/aws") {
+    candidates = ["status", "validate", "s3tables", "iam", "sso", "bedrock"];
   } else if (cmd === "/iceberg") {
     candidates = ["query", "schema", "stats", "properties", "partition-spec", "branches", "snapshots", "explain", "compact", "expire", "delete-where"];
   } else if (cmd === "/memory" || cmd === "/ai-memory") {
     candidates = ["stats", "remember", "recall", "audit", "training", "branches", "compact", "show", "set", "reset"];
   } else if (cmd === "/models") {
-    candidates = ["list", "recommend", "search", "show", "plan", "pull", "load", "stop", "context", "drafter", "sampling", "families"];
+    candidates = ["list", "recommend", "search", "show", "plan", "pull", "load", "stop", "context", "drafter", "sampling", "families", "--provider"];
   } else if (cmd === "/agents") {
     candidates = ["list", "show", "tree", "use", "new", "fork", "mode", "tune", "child", "route", "delegate", "optimize", "history"];
   }
@@ -198,16 +206,20 @@ function renderWorkbenchHelp(ctx: CliContext): void {
   const entries: Array<[string, string]> = [
     ["/1 .. /6, /section <1-6>", "Switch active workbench section header"],
     ["/status, /hardware, /doctor", "Inspect Yggdryl service, 3-tier hardware & diagnostics"],
-    ["/models, /recommend", "List managed models or show >= 10 tok/s hardware recommendations"],
-    ["/plan <model>, /load <model>", "Show 3-tier VRAM/DRAM/SSD placement plan or load active model"],
+    ["/models [--provider aws]", "List local 3-tier & live AWS Bedrock/SageMaker models"],
+    ["/recommend, /plan <model>", "Show >= 10 tok/s recommendations or 3-tier VRAM/DRAM/SSD plan"],
+    ["/load <model>", "Load active model into the 3-tier Yggdryl Engine"],
     ["/ledger, /flex, /goal [g]", "Inspect MemoryLedger, reclaim idle KV cache, or set optimization goal"],
     ["/agents, /agent <id>, /tree", "List UUIDv7 agents, switch active agent, or view @A2A specialist tree"],
-    ["/data <subcommand...>", "Run any `yggdryl data` command (read, write, convert, schema, stats, ls)"],
-    ["/sql <SELECT ...>", "Execute DuckDB 2.0 & Arrow Expression SQL query"],
+    ["/fs <subcommand...>", "Run `yggdryl fs` (ls, glob, cat, put, cp, mv, rm, stat, hash, compress, zip)"],
+    ["/table <subcommand...>", "Run `yggdryl table` across all 10 formats (read, write, convert, schema, stats, compact)"],
+    ["/data <subcommand...>", "Backwards-compatible `yggdryl data` alias"],
+    ["/sql <SELECT | MERGE INTO>", "Execute URI-native DuckDB 2.0 SQL or MERGE INTO / WRITE INTO DML"],
     ["/iceberg <subcommand...>", "Query or inspect Apache Iceberg v3 tables"],
     ["/memory <subcommand...>", "Manage ArrowMemoryStore (`stats`, `remember`, `recall`) or RAM/VRAM limits (`show`, `set`)"],
+    ["/aws <iam|sso|bedrock|...>", "Manage AWS IAM, SSO PKCE login, S3 Tables, and Bedrock/SageMaker models"],
     ["/connections [sub...]", "Inspect or connect Claude Code, Cursor, OpenCode, Codex, Cline, Continue"],
-    ["/docs [topic]", "Open built-in Yggdryl reference guides"],
+    ["/docs [topic]", "Open built-in Yggdryl reference guides (`duckdb-ext`, `mcp`, `fs`, `table`, `aws`)"],
     ["/quit", "Exit interactive workbench"],
   ];
   for (const [cmd, desc] of entries) {
@@ -314,6 +326,12 @@ export async function dispatchWorkbenchInput(
       return;
     case "/tree":
       await runSubCliArgs(ctx, ["agents", "tree", ...rest]);
+      return;
+    case "/fs":
+      await runSubCliArgs(ctx, ["fs", ...(rest.length > 0 ? rest : ["--help"])]);
+      return;
+    case "/table":
+      await runSubCliArgs(ctx, ["table", ...(rest.length > 0 ? rest : ["--help"])]);
       return;
     case "/data":
       await runSubCliArgs(ctx, ["data", ...(rest.length > 0 ? rest : ["--help"])]);

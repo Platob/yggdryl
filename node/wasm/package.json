@@ -16,6 +16,11 @@
       "import": "./dist/browser.js",
       "default": "./dist/browser.js"
     },
+    "./universal": {
+      "types": "./dist/universal-core.d.ts",
+      "import": "./dist/universal-core.js",
+      "default": "./dist/universal-core.js"
+    },
     "./wasm": "./wasm/yggdryl_wasm.wasm"
   },
   "files": [

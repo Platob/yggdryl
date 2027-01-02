@@ -31,13 +31,19 @@ function parseCsvList(val: string): string[] {
 export function registerDataCommand(program: Command, getCtx: () => CliContext): void {
   const data = program
     .command("data")
-    .summary("Universal BaseTable I/O across 9 Arrow/Parquet/Iceberg/DRAM/JSON/CSV/Avro formats");
+    .summary(
+      "Universal BaseTable & BaseURI I/O alias (`yggdryl table` + `yggdryl fs` across all 10 formats)",
+    );
 
   data
     .command("read")
-    .summary("Read & filter structured datasets from local, S3, HTTP, DRAM, or Iceberg URIs")
+    .summary("Read & filter structured datasets from local, S3, HTTP, DRAM, Excel, or Iceberg URIs")
     .argument("<uri>", "Dataset URI or path")
-    .option("-f, --format <fmt>", "Explicit format (`parquet`, `arrow`, `iceberg`, `dram`, `json`, `jsonl`, `csv`, `tsv`, `avro`)")
+    .option(
+      "-f, --format <fmt>",
+      "Explicit format (`parquet`, `arrow`, `iceberg`, `dram`, `excel`, `json`, `jsonl`, `csv`, `tsv`, `avro`)",
+    )
+    .option("--sheet <name>", "Worksheet name for Excel `.xlsx` / `.xlsm`")
     .option("-w, --where <expr>", "SQL predicate filter pushed down to zone-maps & evaluator")
     .option("-s, --select <cols>", "Comma-separated projected columns", parseCsvList)
     .option("-l, --limit <n>", "Max rows to return", (v) => Number.parseInt(v, 10))
@@ -63,6 +69,7 @@ export function registerDataCommand(program: Command, getCtx: () => CliContext):
     .argument("<uri>", "Target dataset URI or path")
     .option("-i, --input <json-or-file>", "Inline JSON array, `@file.json`, file path, or `-` for stdin")
     .option("-f, --format <fmt>", "Explicit target table format")
+    .option("--sheet <name>", "Target worksheet name for Excel `.xlsx`")
     .addOption(
       new Option("-m, --mode <mode>", "Write disposition mode")
         .choices([...IO_MODES])
@@ -86,6 +93,7 @@ export function registerDataCommand(program: Command, getCtx: () => CliContext):
     .argument("<target-uri>", "Target dataset URI")
     .option("--source-format <fmt>", "Explicit source format")
     .option("--target-format <fmt>", "Explicit target format")
+    .option("--sheet <name>", "Excel worksheet name")
     .addOption(
       new Option("-m, --mode <mode>", "Target write mode")
         .choices([...IO_MODES])
@@ -110,6 +118,7 @@ export function registerDataCommand(program: Command, getCtx: () => CliContext):
     .summary("Inspect Arrow schema, types, nullability & column metadata for a dataset URI")
     .argument("<uri>", "Dataset URI")
     .option("-f, --format <fmt>", "Explicit format")
+    .option("--sheet <name>", "Worksheet name for Excel `.xlsx` / `.xlsm`")
     .option("--json", "Output machine-readable JSON")
     .action(async (uri, opts) => {
       const { runDataSchema } = await import("./data-runtime.js");
@@ -121,6 +130,7 @@ export function registerDataCommand(program: Command, getCtx: () => CliContext):
     .summary("Inspect row counts, byte sizes, null counts & min/max zone-map statistics")
     .argument("<uri>", "Dataset URI")
     .option("-f, --format <fmt>", "Explicit format")
+    .option("--sheet <name>", "Worksheet name for Excel `.xlsx` / `.xlsm`")
     .option("--json", "Output machine-readable JSON")
     .action(async (uri, opts) => {
       const { runDataStats } = await import("./data-runtime.js");

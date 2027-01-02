@@ -1,18 +1,27 @@
-import type { Command } from "@commander-js/extra-typings";
+import { Option, type Command } from "@commander-js/extra-typings";
 import type { CliContext } from "../lib/context.js";
+
+export const MODEL_PROVIDERS = ["all", "local", "aws", "bedrock", "sagemaker"] as const;
+export type ModelProviderFilter = (typeof MODEL_PROVIDERS)[number];
 
 export function registerModelsCommand(program: Command, getCtx: () => CliContext): void {
   const models = program
     .command("models")
     .alias("model")
-    .summary("Discover, plan 3-tier placement, pull, load & tune managed models");
+    .summary("Discover, plan 3-tier placement, pull, load & tune local and AWS Bedrock/SageMaker models");
 
   models
     .command("list", { isDefault: true })
     .alias("ls")
-    .summary("List registered & discovered models with 3-tier placement and estimated tok/s")
+    .summary("List local 3-tier & live discovered AWS Bedrock/SageMaker models with placement and tok/s")
     .option("-a, --all", "Include all catalog & unloaded models")
     .option("--hidden", "Include hidden models")
+    .addOption(
+      new Option(
+        "--provider <provider>",
+        "Filter by provider (`all`, `local`, `aws`, `bedrock`, `sagemaker`)",
+      ).choices([...MODEL_PROVIDERS]),
+    )
     .option("--sort <field>", "Sort by `name`, `speed`, or `size`", "speed")
     .option("--family <family>", "Filter by model family")
     .option("--json", "Output machine-readable JSON")

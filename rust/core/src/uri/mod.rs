@@ -27,6 +27,7 @@ use crate::aws::uri::{Ari, Arl, Arn};
 use crate::error::{Error, Result};
 use crate::iceberg::IcebergUri;
 
+pub use crate::http::{Headers, MAX_METADATA_BYTES};
 pub use http::HttpUri;
 pub use local::{Lri, Lrl, Lrn};
 pub use mem::{Mri, Mrl, Mrn, RamStore, ram_store};
@@ -1124,6 +1125,86 @@ pub trait BaseURI: Send + Sync {
         let encoded_stream = target_codec.encode_stream(stream, options, config)?;
         self.write_stream(encoded_stream, config).await
     }
+
+    // -------------------------------------------------------------------------
+    // Optimistic Text/Bytes Reads, Streaming XXH3 Hashing & `< 65 KB` Headers
+    // -------------------------------------------------------------------------
+
+    /// Reads decompressed resource bytes and decodes them into a UTF-8 `String`
+    /// (zero-copy when already valid UTF-8, transparently transcoding Windows-1252 / Latin-1 otherwise).
+    async fn read_text(&self) -> Result<String> {
+        let bytes = self.read_decoded_bytes().await?;
+        let charset = self.media_type().charset;
+        Ok(crate::media::charset::decode_bytes_to_utf8_string(
+            bytes,
+            charset.as_deref(),
+        ))
+    }
+
+    /// Optimistically reads and decodes resource text, returning `Ok(String::new())` on `NotFound`
+    /// without issuing preflight `exists()` syscalls or remote round-trips.
+    async fn read_text_or_default(&self) -> Result<String> {
+        match self.read_text().await {
+            Ok(text) => Ok(text),
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(Error::Network(ref msg))
+                if msg.starts_with("HTTP 404 ")
+                    || msg.contains("404 Not Found")
+                    || msg.contains("NoSuchKey") =>
+            {
+                Ok(String::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Optimistically reads raw resource bytes, returning `Ok(Vec::new())` on `NotFound`
+    /// without issuing preflight `exists()` syscalls or remote round-trips.
+    async fn read_bytes_or_default(&self) -> Result<Vec<u8>> {
+        match self.read_bytes().await {
+            Ok(bytes) => Ok(bytes),
+            Err(Error::Io(ref e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(Error::Network(ref msg))
+                if msg.starts_with("HTTP 404 ")
+                    || msg.contains("404 Not Found")
+                    || msg.contains("NoSuchKey") =>
+            {
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Streams resource bytes via `read_stream` and computes the 64-bit XXH3 digest (`seed = 0`).
+    async fn xxh3_64(&self) -> Result<u64> {
+        let st = self.read_stream(&StreamBatchConfig::default()).await?;
+        let (h64, _h128, _bytes) = crate::xxhash::hash_byte_stream_xxh3(st, 0).await?;
+        Ok(h64)
+    }
+
+    /// Streams resource bytes via `read_stream` and computes the 128-bit XXH3 digest (`seed = 0`).
+    async fn xxh3_128(&self) -> Result<u128> {
+        let st = self.read_stream(&StreamBatchConfig::default()).await?;
+        let (_h64, h128, _bytes) = crate::xxhash::hash_byte_stream_xxh3(st, 0).await?;
+        Ok(h128)
+    }
+
+    /// Builds `< 65 KB` [`Headers`] metadata for this resource (`content-type`, `content-encoding`,
+    /// `yggdryl.uri`, `yggdryl.scheme`, `yggdryl.media_type`), overridden by HTTP URIs to enrich
+    /// via an optimistic `HEAD` request.
+    async fn headers(&self) -> Result<Headers> {
+        let mut hdrs = Headers::new();
+        let media = self.media_type();
+        hdrs.set_media_type(&media);
+        hdrs.insert(crate::http::header_keys::META_URI, self.canonical_string());
+        hdrs.insert(crate::http::header_keys::META_SCHEME, self.scheme());
+        hdrs.insert(
+            crate::http::header_keys::META_MEDIA_TYPE,
+            media.encoding.as_str(),
+        );
+        hdrs.compact_to_max_bytes(MAX_METADATA_BYTES);
+        Ok(hdrs)
+    }
 }
 
 impl Clone for Box<dyn BaseURI> {
@@ -1714,6 +1795,58 @@ impl BaseURI for URI {
             Self::Url(v) => v.delete().await,
             Self::Urn(v) => v.delete().await,
             Self::Raw(v) => v.delete().await,
+        }
+    }
+
+    async fn read_text(&self) -> Result<String> {
+        match self {
+            Self::Url(v) => v.read_text().await,
+            Self::Urn(v) => v.read_text().await,
+            Self::Raw(v) => v.read_text().await,
+        }
+    }
+
+    async fn read_text_or_default(&self) -> Result<String> {
+        match self {
+            Self::Url(v) => v.read_text_or_default().await,
+            Self::Urn(v) => v.read_text_or_default().await,
+            Self::Raw(v) => v.read_text_or_default().await,
+        }
+    }
+
+    async fn read_bytes_or_default(&self) -> Result<Vec<u8>> {
+        match self {
+            Self::Url(v) => v.read_bytes_or_default().await,
+            Self::Urn(v) => v.read_bytes_or_default().await,
+            Self::Raw(v) => v.read_bytes_or_default().await,
+        }
+    }
+
+    async fn xxh3_64(&self) -> Result<u64> {
+        match self {
+            Self::Url(v) => v.xxh3_64().await,
+            Self::Urn(v) => v.xxh3_64().await,
+            Self::Raw(v) => v.xxh3_64().await,
+        }
+    }
+
+    async fn xxh3_128(&self) -> Result<u128> {
+        match self {
+            Self::Url(v) => v.xxh3_128().await,
+            Self::Urn(v) => v.xxh3_128().await,
+            Self::Raw(v) => v.xxh3_128().await,
+        }
+    }
+
+    async fn headers(&self) -> Result<Headers> {
+        match self {
+            Self::Url(URL::Http(v)) => v.headers().await,
+            Self::Url(URL::Lrl(v)) => v.headers().await,
+            Self::Url(URL::Mrl(v)) => v.headers().await,
+            Self::Url(URL::Arl(v)) => v.headers().await,
+            Self::Url(URL::Iceberg(v)) => v.headers().await,
+            Self::Urn(v) => v.headers().await,
+            Self::Raw(v) => v.headers().await,
         }
     }
 }

@@ -187,6 +187,40 @@ const WASM_DIRECT_RPC_METHODS = new Set([
   "time.now_ns",
 ]);
 
+function hasAwsDiscoveryContext(params: Record<string, unknown>, env: NodeJS.ProcessEnv): boolean {
+  const provider = typeof params["provider"] === "string" ? params["provider"].trim().toLowerCase() : "";
+  if (provider === "local") return false;
+  if (provider === "aws" || provider === "bedrock" || provider === "sagemaker") return true;
+  if (
+    env["AWS_ACCESS_KEY_ID"]?.trim() ||
+    env["AWS_PROFILE"]?.trim() ||
+    env["AWS_WEB_IDENTITY_TOKEN_FILE"]?.trim() ||
+    env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]?.trim()
+  ) {
+    return true;
+  }
+  const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || os.homedir();
+  const credsPath = env["AWS_SHARED_CREDENTIALS_FILE"]?.trim() || path.join(home, ".aws", "credentials");
+  const cfgPath = env["AWS_CONFIG_FILE"]?.trim() || path.join(home, ".aws", "config");
+  return isReadableFile(credsPath) || isReadableFile(cfgPath);
+}
+
+function rpcWasmWithDataFallback(
+  wasm: YggdrylWasmCore,
+  method: string,
+  fallbackMethod: string,
+  params: Record<string, unknown>,
+): unknown {
+  try {
+    return wasm.rpc(method, params);
+  } catch (err) {
+    if (err instanceof WasmExecutionError && err.message.toLowerCase().includes("unknown")) {
+      return wasm.rpc(fallbackMethod, params);
+    }
+    throw err;
+  }
+}
+
 async function executeSiteRpc(
   method: string,
   params: Record<string, unknown>,
@@ -218,27 +252,55 @@ async function executeSiteRpc(
   // 2. In-process Rust WebAssembly (`@yggdryl/wasm`) execution for stateful session & data lab!
   if (wasm) {
     const m = method.trim();
-    if (m === "data.read") {
-      const r = await tryReadTableViaWasm(wasm, params, cwd);
-      if (r !== null) return r;
-    } else if (m === "data.write") {
-      const r = await tryWriteTableViaWasm(wasm, params, cwd);
-      if (r !== null) return r;
-    } else if (m === "data.convert") {
-      const r = await tryConvertTableViaWasm(wasm, params, cwd);
-      if (r !== null) return r;
-    } else if (m === "data.schema") {
-      const r = await trySchemaTableViaWasm(wasm, params, cwd);
-      if (r !== null) return r;
-    } else if (m === "data.stats") {
-      const r = await tryStatsTableViaWasm(wasm, params, cwd);
-      if (r !== null) return r;
-    } else if (m === "data.compress") {
+    if (m === "data.read" || m === "table.read") {
+      if (!params["sheet"]) {
+        const r = await tryReadTableViaWasm(wasm, params, cwd);
+        if (r !== null) return r;
+      }
+    } else if (m === "data.write" || m === "table.write") {
+      if (!params["sheet"]) {
+        const r = await tryWriteTableViaWasm(wasm, params, cwd);
+        if (r !== null) return r;
+      }
+    } else if (m === "data.convert" || m === "table.convert") {
+      if (!params["sheet"] && !params["source_sheet"] && !params["target_sheet"]) {
+        const r = await tryConvertTableViaWasm(wasm, params, cwd);
+        if (r !== null) return r;
+      }
+    } else if (m === "data.schema" || m === "table.schema") {
+      if (!params["sheet"]) {
+        const r = await trySchemaTableViaWasm(wasm, params, cwd);
+        if (r !== null) return r;
+      }
+    } else if (m === "data.stats" || m === "table.stats") {
+      if (!params["sheet"]) {
+        const r = await tryStatsTableViaWasm(wasm, params, cwd);
+        if (r !== null) return r;
+      }
+    } else if (m === "data.compress" || m === "fs.compress") {
       const r = await tryCompressViaWasm(wasm, params, cwd);
       if (r !== null) return r;
-    } else if (m === "data.decompress") {
+    } else if (m === "data.decompress" || m === "fs.decompress") {
       const r = await tryDecompressViaWasm(wasm, params, cwd);
       if (r !== null) return r;
+    } else if (
+      m === "data.ls" ||
+      m === "fs.ls" ||
+      m === "data.glob" ||
+      m === "fs.glob" ||
+      m === "data.zip" ||
+      m === "fs.zip"
+    ) {
+      const u = String(params["uri"] ?? params["pattern"] ?? params["archive_uri"] ?? params["archive"] ?? "");
+      if (u.toLowerCase().startsWith("mem://")) {
+        const fallback = `data.${m.split(".")[1]}`;
+        return rpcWasmWithDataFallback(wasm, m, fallback, params);
+      }
+    } else if (m.startsWith("fs.") || m === "table.compact") {
+      const u = String(params["uri"] ?? params["source"] ?? "");
+      if (u.toLowerCase().startsWith("mem://")) {
+        return wasm.rpc(m, params);
+      }
     } else if (m.startsWith("iceberg.")) {
       const u = typeof params["uri"] === "string" ? params["uri"] : "";
       if (u.toLowerCase().startsWith("mem://")) {
@@ -246,13 +308,16 @@ async function executeSiteRpc(
       }
     } else if (m === "sql.query") {
       const bindings = (params["bindings"] ?? {}) as Record<string, unknown>;
-      const allMem = Object.values(bindings).every(
+      const bindKeys = Object.keys(bindings);
+      const allMem = bindKeys.length > 0 && Object.values(bindings).every(
         (v) => typeof v === "string" && v.toLowerCase().startsWith("mem://"),
       );
       const out = params["out"] ?? params["output_uri"];
-      if (!out && allMem) {
+      if (!out && (allMem || Array.isArray(params["rows"]))) {
         return wasm.rpc("sql.query", params);
       }
+    } else if (m === "models.list" && daemonBin && hasAwsDiscoveryContext(params, env)) {
+      // Let daemonBin handle models.list so live AWS Bedrock & SageMaker models are included
     } else if (WASM_DIRECT_RPC_METHODS.has(m)) {
       return wasm.rpc(m, params);
     }

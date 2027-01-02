@@ -706,3 +706,408 @@ async fn generic_io_modes_overwrite_range_append_by_merge_by_and_by_selector_acr
     }
 }
 
+#[tokio::test]
+async fn excel_table_single_and_multi_sheet_timestamps_sparse_nulls_and_all_write_modes() {
+    use yggdryl::media::{MediaType, MimeType};
+    use yggdryl::table::{
+        BySelector, GenericArrowReader, list_excel_sheets, schema_total_metadata_bytes,
+    };
+    use yggdryl::uri::BaseURI;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let xlsx_path = tmp.path().join("analytics").join("workbook.xlsx");
+    let base_uri_str = URI::from(Lrl::from_path(&xlsx_path)).to_string();
+
+    // 1. Write Sheet 1 (`Summary` via `#Summary` fragment) with sparse nulls, 64-bit UTC nanosecond
+    //    timestamps (testing Excel 1900 serial date conversion), booleans, floats, ints, strings, and Arrow metadata!
+    let mut id_field = Field::new("id", DataType::Int64, false);
+    id_field.set_metadata(HashMap::from([(
+        "yggdryl.pk".to_string(),
+        "true".to_string(),
+    )]));
+    let summary_schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            id_field,
+            Field::new("label", DataType::Utf8, true),
+            Field::new("amount", DataType::Float64, true),
+            Field::new("verified", DataType::Boolean, true),
+            Field::new(
+                "event_ts_ns",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                true,
+            ),
+        ],
+        HashMap::from([("yggdryl.domain".to_string(), "finance_xlsx".to_string())]),
+    ));
+
+    let t1_ns: i64 = 1_767_225_600_000_000_000; // 2026-01-01T00:00:00Z
+    let t3_ns: i64 = 1_767_312_000_500_000_000; // 2026-01-02T00:00:00.500Z
+    let summary_batch = RecordBatch::try_new(
+        Arc::clone(&summary_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringArray::from(vec![
+                Some("Alpha & <Beta>"),
+                None,
+                Some("Gamma"),
+            ])),
+            Arc::new(Float64Array::from(vec![Some(125.5), Some(0.0), None])),
+            Arc::new(BooleanArray::from(vec![Some(true), None, Some(false)])),
+            Arc::new(
+                TimestampNanosecondArray::from(vec![Some(t1_ns), None, Some(t3_ns)])
+                    .with_timezone("UTC"),
+            ),
+        ],
+    )
+    .expect("summary_batch");
+
+    let summary_uri = format!("{base_uri_str}#Summary");
+    let summary_tbl = Table::open(summary_uri.as_str()).await.expect("open #Summary");
+    assert_eq!(summary_tbl.format(), TableFormat::Excel);
+    summary_tbl
+        .write_batches(vec![summary_batch], &TableWriteOptions::overwrite())
+        .await
+        .expect("write #Summary");
+
+    // Verify MIME sniffing disambiguates `.xlsx` ZIP magic (`PK\x03\x04` + `xl/workbook.xml`) from generic `.zip`!
+    let raw_xlsx_bytes = URI::from(Lrl::from_path(&xlsx_path))
+        .read_bytes()
+        .await
+        .expect("read raw xlsx");
+    let sniffed_media = MediaType::sniff(&raw_xlsx_bytes, None);
+    assert_eq!(
+        sniffed_media.encoding,
+        MimeType::ApplicationVndOpenxmlformatsSpreadsheetmlSheet
+    );
+    assert_eq!(sniffed_media.to_table_format(), Some(TableFormat::Excel));
+
+    // Also verify extensionless Excel workbook sniffing via `GenericArrowReader`!
+    let extless_path = tmp.path().join("extensionless_excel_blob");
+    std::fs::write(&extless_path, &raw_xlsx_bytes).expect("write extensionless xlsx");
+    let extless_batches = GenericArrowReader::read_uri_batches(
+        URI::from(Lrl::from_path(&extless_path)),
+        &TableReadOptions::default(),
+    )
+    .await
+    .expect("read extensionless xlsx");
+    assert_eq!(extless_batches[0].num_rows(), 3);
+
+    // 2. Write Sheet 2 (`#Ledger`) into the SAME `.xlsx` workbook and exercise all 6 `WriteMode`s
+    //    while confirming `#Summary` remains completely intact!
+    let ledger_schema = Arc::new(Schema::new(vec![
+        Field::new("tx_id", DataType::Int64, false),
+        Field::new("account", DataType::Utf8, false),
+        Field::new("cents", DataType::Int64, false),
+    ]));
+    let make_ledger = |ids: Vec<i64>, accts: Vec<&str>, cents: Vec<i64>| -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::clone(&ledger_schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(accts)),
+                Arc::new(Int64Array::from(cents)),
+            ],
+        )
+        .unwrap()
+    };
+
+    let ledger_uri = format!("{base_uri_str}#Ledger");
+    let ledger_tbl = Table::open(ledger_uri.as_str()).await.expect("open #Ledger");
+
+    // Mode 1: Overwrite
+    let rep_ow = ledger_tbl
+        .write_batches(
+            vec![make_ledger(vec![10, 20], vec!["rev", "ops"], vec![1000, 2000])],
+            &TableWriteOptions::overwrite(),
+        )
+        .await
+        .expect("Ledger Overwrite");
+    assert_eq!(rep_ow.rows_written, 2);
+
+    // Mode 2: ErrorIfExists (must error now that `#Ledger` is non-empty!)
+    let err_res = ledger_tbl
+        .write_batches(
+            vec![make_ledger(vec![99], vec!["err"], vec![1])],
+            &TableWriteOptions {
+                mode: WriteMode::ErrorIfExists,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(err_res.is_err(), "ErrorIfExists must reject non-empty Excel sheet");
+
+    // Mode 3: Append
+    ledger_tbl
+        .write_batches(
+            vec![make_ledger(vec![30], vec!["rnd"], vec![3000])],
+            &TableWriteOptions::append(),
+        )
+        .await
+        .expect("Ledger Append");
+    assert_eq!(ledger_tbl.count_rows().await.unwrap(), 3);
+
+    // Mode 4: AppendBy (`tx_id` = 20 skipped, `tx_id` = 40 inserted)
+    let rep_ab = ledger_tbl
+        .append_by(
+            vec![make_ledger(vec![20, 40], vec!["dup", "mkt"], vec![9999, 4000])],
+            BySelector::column("tx_id"),
+        )
+        .await
+        .expect("Ledger AppendBy");
+    assert_eq!(rep_ab.rows_inserted, 1);
+    assert_eq!(rep_ab.rows_skipped, 1);
+    assert_eq!(ledger_tbl.count_rows().await.unwrap(), 4);
+
+    // Mode 5: MergeBy (`tx_id` = 20 updated to 2500, `tx_id` = 50 inserted)
+    let rep_mb = ledger_tbl
+        .merge_by(
+            vec![make_ledger(vec![20, 50], vec!["ops_v2", "tax"], vec![2500, 5000])],
+            BySelector::column("tx_id"),
+        )
+        .await
+        .expect("Ledger MergeBy");
+    assert_eq!(rep_mb.rows_updated, 1);
+    assert_eq!(rep_mb.rows_inserted, 1);
+    assert_eq!(ledger_tbl.count_rows().await.unwrap(), 5);
+
+    // Mode 6: OverwriteRange (`tx_id` in `[30, 40]` replaced by `35`)
+    ledger_tbl
+        .overwrite_range(
+            vec![make_ledger(vec![35], vec!["mid"], vec![3500])],
+            BySelector::range(
+                "tx_id",
+                yggdryl::expr::LiteralValue::Int64(30),
+                yggdryl::expr::LiteralValue::Int64(40),
+            ),
+        )
+        .await
+        .expect("Ledger OverwriteRange");
+    assert_eq!(ledger_tbl.count_rows().await.unwrap(), 4); // 10, 20, 35, 50
+
+    // Verify workbook lists both sheets (`Summary` and `Ledger`) and `#Summary` roundtrips
+    // embedded Arrow metadata, sparse nulls, and 64-bit nanosecond timestamps!
+    let final_wb_bytes = URI::from(Lrl::from_path(&xlsx_path))
+        .read_bytes()
+        .await
+        .unwrap();
+    let sheet_names = list_excel_sheets(&final_wb_bytes).expect("list_excel_sheets");
+    assert_eq!(sheet_names, vec!["Summary".to_string(), "Ledger".to_string()]);
+
+    let read_summary_schema = summary_tbl.schema().await.expect("summary schema");
+    assert_eq!(
+        read_summary_schema.metadata().get("yggdryl.domain").map(String::as_str),
+        Some("finance_xlsx")
+    );
+    assert!(schema_total_metadata_bytes(&read_summary_schema) < yggdryl::http::MAX_METADATA_BYTES);
+
+    let sum_batches = summary_tbl
+        .read_batches(&TableReadOptions::default())
+        .await
+        .expect("read #Summary");
+    assert_eq!(sum_batches.len(), 1);
+    let sb = &sum_batches[0];
+    assert_eq!(sb.num_rows(), 3);
+
+    let labels = sb.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+    assert_eq!(labels.value(0), "Alpha & <Beta>");
+    assert!(labels.is_null(1), "sparse missing cell B3 -> NULL");
+    assert_eq!(labels.value(2), "Gamma");
+
+    let amounts = sb.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+    assert!((amounts.value(0) - 125.5).abs() < 1e-9);
+    assert!(amounts.is_null(2), "sparse missing cell C4 -> NULL");
+
+    let ts_col = sb
+        .column(4)
+        .as_any()
+        .downcast_ref::<TimestampNanosecondArray>()
+        .expect("64-bit TimestampNanosecondArray");
+    assert!((ts_col.value(0) - t1_ns).abs() < 5_000_000); // sub-5ms serial precision
+    assert!(ts_col.is_null(1));
+    assert!((ts_col.value(2) - t3_ns).abs() < 5_000_000);
+
+    // Also verify `?sheet=Ledger` query-param sheet selection!
+    let query_ledger_tbl = Table::open(format!("{base_uri_str}?sheet=Ledger"))
+        .await
+        .expect("open ?sheet=Ledger");
+    let q_res = query_ledger_tbl
+        .query_sql_batches("SELECT cents FROM tbl WHERE tx_id = 20")
+        .await
+        .unwrap();
+    let cents_arr = q_res[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(cents_arr.value(0), 2500);
+}
+
+#[tokio::test]
+async fn oversized_arrow_metadata_compacted_under_65kb_across_formats() {
+    use yggdryl::http::MAX_METADATA_BYTES;
+    use yggdryl::table::{schema_total_metadata_bytes, serialize_arrow_schema_json};
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Construct an Arrow Schema with > 130 KB of combined Schema + Field metadata!
+    let mut f0 = Field::new("id", DataType::Int64, false);
+    f0.set_metadata(HashMap::from([
+        ("yggdryl.col.role".to_string(), "pk".to_string()),
+        ("user.huge_field_blob".to_string(), "F".repeat(70_000)),
+    ]));
+    let mut f1 = Field::new("payload", DataType::Utf8, false);
+    f1.set_metadata(HashMap::from([(
+        "user.second_blob".to_string(),
+        "G".repeat(45_000),
+    )]));
+
+    let oversized_schema = Arc::new(Schema::new_with_metadata(
+        vec![f0, f1],
+        HashMap::from([
+            ("yggdryl.table.owner".to_string(), "compaction_suite".to_string()),
+            ("user.huge_schema_doc".to_string(), "S".repeat(60_000)),
+        ]),
+    ));
+    assert!(
+        schema_total_metadata_bytes(&oversized_schema) > 170_000,
+        "pre-compaction metadata must exceed 170 KB"
+    );
+
+    let serialized_json = serialize_arrow_schema_json(&oversized_schema).expect("serialize compacted json");
+    assert!(
+        serialized_json.len() <= MAX_METADATA_BYTES,
+        "serialized _arrow_schema.json ({}) must be <= {} bytes",
+        serialized_json.len(),
+        MAX_METADATA_BYTES
+    );
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&oversized_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec!["a", "b"])),
+        ],
+    )
+    .unwrap();
+
+    for (ext, fmt) in [
+        ("parquet", TableFormat::Parquet),
+        ("arrow", TableFormat::ArrowIpc),
+        ("avro", TableFormat::Avro),
+        ("xlsx", TableFormat::Excel),
+        ("jsonl", TableFormat::JsonLines),
+    ] {
+        let path = tmp.path().join(format!("compacted_meta.{ext}"));
+        let tbl = Table::open_file(URI::from(Lrl::from_path(&path)), fmt).unwrap();
+        tbl.write_batches(vec![batch.clone()], &TableWriteOptions::overwrite())
+            .await
+            .unwrap_or_else(|e| panic!("write {ext} failed: {e}"));
+
+        // Reopen fresh Table instance to read persisted schema from disk/footer/docProps/sidecar
+        let reopened = Table::open_file(URI::from(Lrl::from_path(&path)), fmt).unwrap();
+        let persisted_schema = reopened.schema().await.unwrap();
+        let meta_bytes = schema_total_metadata_bytes(&persisted_schema);
+        assert!(
+            meta_bytes <= MAX_METADATA_BYTES,
+            "{ext} persisted metadata ({meta_bytes} B) exceeded MAX_METADATA_BYTES ({MAX_METADATA_BYTES} B)"
+        );
+        assert_eq!(
+            persisted_schema
+                .metadata()
+                .get("yggdryl.table.owner")
+                .map(String::as_str),
+            Some("compaction_suite"),
+            "{ext} essential yggdryl.* schema metadata must survive compaction"
+        );
+        assert_eq!(
+            persisted_schema
+                .field(0)
+                .metadata()
+                .get("yggdryl.col.role")
+                .map(String::as_str),
+            Some("pk"),
+            "{ext} essential yggdryl.* field metadata must survive compaction"
+        );
+    }
+}
+
+#[tokio::test]
+async fn cp1252_legacy_csv_and_json_tables_decode_cleanly_without_utf8_errors() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Raw CP-1252 bytes:
+    // - 0xE9 = 'é' ("Café")
+    // - 0x96 = '–' (en-dash)
+    // - 0x93 / 0x94 = '“' / '”' (smart quotes)
+    // - 0x80 = '€' (Euro sign)
+    let csv_path = tmp.path().join("legacy_cp1252.csv");
+    let mut raw_csv = b"id,merchant,note\n1,Caf".to_vec();
+    raw_csv.push(0xE9); // é
+    raw_csv.extend_from_slice(b",Paid ");
+    raw_csv.push(0x80); // €
+    raw_csv.extend_from_slice(b"50 ");
+    raw_csv.push(0x96); // –
+    raw_csv.push(b' ');
+    raw_csv.push(0x93); // “
+    raw_csv.extend_from_slice(b"ok");
+    raw_csv.push(0x94); // ”
+    raw_csv.push(b'\n');
+    std::fs::write(&csv_path, &raw_csv).expect("write cp1252 csv");
+    assert!(std::str::from_utf8(&raw_csv).is_err(), "fixture must be invalid UTF-8");
+
+    let csv_tbl = Table::open(URI::from(Lrl::from_path(&csv_path)))
+        .await
+        .expect("open cp1252 csv");
+    let csv_batches = csv_tbl
+        .read_batches(&TableReadOptions::default())
+        .await
+        .expect("read cp1252 csv without UTF-8 error");
+    assert_eq!(csv_batches[0].num_rows(), 1);
+    let merchants = csv_batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let notes = csv_batches[0]
+        .column(2)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(merchants.value(0), "Café");
+    assert_eq!(notes.value(0), "Paid €50 – “ok”");
+
+    // Legacy CP-1252 JSON Lines file
+    let jsonl_path = tmp.path().join("legacy_cp1252.jsonl");
+    let mut raw_jsonl = b"{\"id\":7,\"city\":\"Z".to_vec();
+    raw_jsonl.push(0xFC); // ü ("Zürich")
+    raw_jsonl.extend_from_slice(b"rich\",\"price\":\"");
+    raw_jsonl.push(0x80); // €
+    raw_jsonl.extend_from_slice(b"99\"}\n");
+    std::fs::write(&jsonl_path, &raw_jsonl).expect("write cp1252 jsonl");
+    assert!(std::str::from_utf8(&raw_jsonl).is_err());
+
+    let jsonl_tbl = Table::open(URI::from(Lrl::from_path(&jsonl_path)))
+        .await
+        .expect("open cp1252 jsonl");
+    let jb = jsonl_tbl
+        .read_batches(&TableReadOptions::default())
+        .await
+        .expect("read cp1252 jsonl without UTF-8 error");
+    assert_eq!(jb[0].num_rows(), 1);
+    let city_idx = jb[0].schema().index_of("city").unwrap();
+    let price_idx = jb[0].schema().index_of("price").unwrap();
+    let cities = jb[0]
+        .column(city_idx)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    let prices = jb[0]
+        .column(price_idx)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(cities.value(0), "Zürich");
+    assert_eq!(prices.value(0), "€99");
+}
+
+

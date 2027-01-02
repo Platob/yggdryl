@@ -9,15 +9,17 @@
 //! - Managed Iceberg REST Catalog endpoint (`https://s3tables.<region>.amazonaws.com/iceberg`)
 //! - Comprehensive live AWS storage validation (`validate_aws_storage`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::aws::error::AwsApiError;
 use crate::aws::s3::{
     S3PutReport, S3TransferConfig, StsCallerIdentity, aws_http_session, s3_create_bucket_if_missing,
     s3_delete_objects_batch, s3_get_range, s3_head_object, s3_read_bytes_optimized,
@@ -25,7 +27,10 @@ use crate::aws::s3::{
 };
 use crate::aws::{Arl, Arn, AwsContext, AwsService};
 use crate::error::{Error, Result};
-use crate::http::{BaseHttpSession, HttpMethod, HttpRequest, HttpResponse};
+use crate::http::{
+    BaseHttpSession, Headers, HttpMethod, HttpRequest, HttpResponse, MAX_METADATA_BYTES,
+    compact_arrow_metadata_map,
+};
 use crate::iceberg::monotonic_now_ns;
 use crate::table::{
     BaseTable, ByKeepStrategy, BySelector, Table, TableReadOptions, TableWriteOptions, WriteMode,
@@ -135,7 +140,7 @@ impl S3TablesClient {
             return ov.clone();
         }
         let cfg_reg = self.ctx.config().region;
-        if cfg_reg == "us-east-1"
+        if (cfg_reg == crate::aws::DEFAULT_AWS_REGION || cfg_reg == "us-east-1")
             && std::env::var("AWS_REGION").is_err()
             && std::env::var("AWS_DEFAULT_REGION").is_err()
         {
@@ -401,13 +406,60 @@ impl S3TablesClient {
         namespace: &str,
         name: &str,
     ) -> Result<(String, String)> {
+        self.create_table_with_schema(table_bucket_arn, namespace, name, None, None)
+            .await
+    }
+
+    /// Creates a managed Apache Iceberg table (`format: "ICEBERG"`) in `table_bucket_arn/namespace`
+    /// with an optional Apache Arrow [`Schema`] and `< 65 KB` compacted [`Headers`] properties block,
+    /// returning `(tableARN, versionToken)`.
+    pub async fn create_table_with_schema(
+        &self,
+        table_bucket_arn: &str,
+        namespace: &str,
+        name: &str,
+        schema: Option<&arrow_schema::Schema>,
+        properties: Option<&Headers>,
+    ) -> Result<(String, String)> {
         let enc_arn = percent_encode_segment(table_bucket_arn);
         let enc_ns = percent_encode_segment(namespace);
         let path = format!("/tables/{enc_arn}/{enc_ns}");
-        let body = serde_json::json!({
+
+        let mut body = serde_json::json!({
             "name": name,
             "format": "ICEBERG"
         });
+
+        if schema.is_some() || properties.is_some() {
+            let mut meta_val = match schema {
+                Some(s) => arrow_schema_to_s3tables_iceberg_metadata(s),
+                None => serde_json::json!({
+                    "iceberg": {
+                        "properties": {}
+                    }
+                }),
+            };
+
+            if let Some(extra_props) = properties {
+                let mut combined: HashMap<String, String> = schema
+                    .map(|s| s.metadata().clone().into())
+                    .unwrap_or_default();
+                for (k, v) in extra_props.to_arrow_metadata_bounded(MAX_METADATA_BYTES) {
+                    combined.insert(k, v);
+                }
+                let compacted = compact_arrow_metadata_map(&combined, MAX_METADATA_BYTES);
+                let mut sorted_keys: Vec<_> = compacted.into_iter().collect();
+                sorted_keys.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+                let mut prop_obj = serde_json::Map::with_capacity(sorted_keys.len());
+                for (k, v) in sorted_keys {
+                    prop_obj.insert(k, serde_json::Value::String(v));
+                }
+                meta_val["iceberg"]["properties"] = serde_json::Value::Object(prop_obj);
+            }
+
+            body["metadata"] = meta_val;
+        }
+
         let resp = self
             .signed_json_call(HttpMethod::Put, &path, &[], Some(&body))
             .await?;
@@ -429,11 +481,7 @@ impl S3TablesClient {
             let detail = self.get_table(table_bucket_arn, namespace, name).await?;
             return Ok((detail.table_arn, detail.version_token));
         }
-        Err(Error::Network(format!(
-            "S3Tables CreateTable HTTP {} for '{namespace}.{name}': {}",
-            resp.status,
-            resp.text().unwrap_or_default().trim()
-        )))
+        Err(AwsApiError::from_http_response("s3tables", &resp).to_error())
     }
 
     /// Lists tables in `table_bucket_arn` (`GET /tables/{tableBucketARN}`).
@@ -547,11 +595,74 @@ impl S3TablesClient {
         if resp.is_success() || resp.status.as_u16() == 404 {
             return Ok(());
         }
-        Err(Error::Network(format!(
-            "S3Tables DeleteTable HTTP {} for '{namespace}.{name}': {}",
-            resp.status,
-            resp.text().unwrap_or_default().trim()
-        )))
+        Err(AwsApiError::from_http_response("s3tables", &resp).to_error())
+    }
+}
+
+/// Converts an Apache Arrow [`Schema`] into Amazon S3 Tables' `CreateTable` `"metadata"` JSON block:
+/// `"metadata": { "iceberg": { "schema": { "fields": [...] }, "properties": { ... } } }`,
+/// mapping `FixedSizeBinary(16)` -> `"uuid"`, `Timestamp(Nanosecond, Some(_))` -> `"timestamptz_ns"`,
+/// and compacting `schema.metadata()` strictly below 65 KB via [`compact_arrow_metadata_map`].
+pub fn arrow_schema_to_s3tables_iceberg_metadata(
+    schema: &arrow_schema::Schema,
+) -> serde_json::Value {
+    let mut fields_json = Vec::with_capacity(schema.fields().len());
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let iceberg_type = arrow_field_to_s3tables_iceberg_type(field);
+        fields_json.push(serde_json::json!({
+            "id": (idx + 1) as i32,
+            "name": field.name(),
+            "type": iceberg_type,
+            "required": !field.is_nullable(),
+        }));
+    }
+
+    let compacted_meta = compact_arrow_metadata_map(schema.metadata(), MAX_METADATA_BYTES);
+    let mut sorted_pairs: Vec<_> = compacted_meta.into_iter().collect();
+    sorted_pairs.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+    let mut props_map = serde_json::Map::with_capacity(sorted_pairs.len());
+    for (k, v) in sorted_pairs {
+        props_map.insert(k, serde_json::Value::String(v));
+    }
+
+    serde_json::json!({
+        "iceberg": {
+            "schema": {
+                "fields": fields_json
+            },
+            "properties": serde_json::Value::Object(props_map)
+        }
+    })
+}
+
+fn arrow_field_to_s3tables_iceberg_type(field: &Field) -> String {
+    if crate::uuid_ext::is_arrow_uuid_field(Some(field), field.data_type()) {
+        return "uuid".to_string();
+    }
+    match field.data_type() {
+        DataType::Boolean => "boolean".to_string(),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::UInt8
+        | DataType::UInt16 => "int".to_string(),
+        DataType::Int64 | DataType::UInt32 | DataType::UInt64 => "long".to_string(),
+        DataType::Float16 | DataType::Float32 => "float".to_string(),
+        DataType::Float64 => "double".to_string(),
+        DataType::Decimal128(p, s) | DataType::Decimal256(p, s) => {
+            format!("decimal({p},{s})")
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View => "string".to_string(),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "binary".to_string(),
+        DataType::FixedSizeBinary(16) => "uuid".to_string(),
+        DataType::FixedSizeBinary(n) => format!("fixed[{n}]"),
+        DataType::Date32 | DataType::Date64 => "date".to_string(),
+        DataType::Time32(_) | DataType::Time64(_) => "time".to_string(),
+        DataType::Timestamp(TimeUnit::Nanosecond, Some(_)) => "timestamptz_ns".to_string(),
+        DataType::Timestamp(TimeUnit::Nanosecond, None) => "timestamp_ns".to_string(),
+        DataType::Timestamp(_, Some(_)) => "timestamptz".to_string(),
+        DataType::Timestamp(_, None) => "timestamp".to_string(),
+        _ => "string".to_string(),
     }
 }
 

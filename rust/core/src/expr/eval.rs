@@ -7,17 +7,17 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray, RecordBatch,
-    RecordBatchOptions, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeBinaryArray, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, NullArray,
+    RecordBatch, RecordBatchOptions, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_cast::cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::concat::concat_batches;
 use arrow_select::filter::filter_record_batch as arrow_filter_batch;
-use arrow_select::take::take_record_batch;
+use arrow_select::take::{take as arrow_take_array, take_record_batch};
 use futures_util::{StreamExt, stream};
 
 use crate::error::{Error, Result};
@@ -25,7 +25,9 @@ use crate::expr::ast::{
     ARROW_FIELD_MAX_META_KEY, ARROW_FIELD_MIN_META_KEY, ARROW_FIELD_NON_NULL_COUNT_META_KEY,
     ARROW_FIELD_NULL_COUNT_META_KEY, ARROW_FIELD_SOURCE_EXPR_META_KEY,
     ARROW_STATS_BATCH_COUNT_META_KEY, ARROW_STATS_ROW_COUNT_META_KEY, BaseExpression, BinaryOp,
-    Expression, LiteralValue, SelectExpr, SortOrder, UnaryOp,
+    Expression, JoinExpr, JoinKind, LiteralValue, MergeIntoExpr, MergeMatchedAction,
+    MergeNotMatchedAction, MergeSource, SelectExpr, SortOrder, SqlDmlOutcome, UnaryOp,
+    WriteIntoExpr,
 };
 use crate::expr::optimizer::{
     compare_literals, contains_aggregate_function, is_aggregate_function_name,
@@ -597,6 +599,8 @@ pub fn filter_record_batch(expr: &Expression, batch: &RecordBatch) -> Result<Rec
         .map_err(|e| Error::Cache(format!("Arrow filter_record_batch error: {e}")))
 }
 
+const JOIN_UNQUALIFIED_META_KEY: &str = "yggdryl.join.unqualified";
+
 fn resolve_column_or_variant_path(name: &str, batch: &RecordBatch) -> Result<ArrayRef> {
     let schema = batch.schema();
     if let Some(idx) = crate::table::schema_ops::resolve_column_index(schema.as_ref(), name) {
@@ -634,7 +638,8 @@ fn resolve_column_or_variant_path(name: &str, batch: &RecordBatch) -> Result<Arr
         return Ok(Arc::clone(col));
     }
 
-    // Nested `StructArray` OR semi-structured `VariantValue` / JSON dot-path (`profile.firstName`, `meta.metrics.tps`)!
+    // Nested `StructArray` OR semi-structured `VariantValue` / JSON dot-path (`profile.firstName`, `meta.metrics.tps`),
+    // OR SQL table-alias qualified column (`u.id` -> `id`) when `u` is not a column on `batch`!
     if let Some((base, sub_path)) = name.split_once('.') {
         if let Some(idx) = crate::table::schema_ops::resolve_column_index(schema.as_ref(), base) {
             let root_col = batch.column(idx);
@@ -642,6 +647,18 @@ fn resolve_column_or_variant_path(name: &str, batch: &RecordBatch) -> Result<Arr
                 return resolve_struct_subpath_array(sa, sub_path);
             }
             return extract_variant_subpath_array(root_col.as_ref(), sub_path);
+        }
+        if !sub_path.is_empty() {
+            return resolve_column_or_variant_path(sub_path, batch);
+        }
+    } else {
+        // Unqualified column lookup on a joined batch (`yggdryl.join.unqualified` field metadata)!
+        if let Some((idx, _)) = schema.fields().iter().enumerate().find(|(_, f)| {
+            f.metadata()
+                .get(JOIN_UNQUALIFIED_META_KEY)
+                .is_some_and(|u| u == name || u.eq_ignore_ascii_case(name))
+        }) {
+            return Ok(Arc::clone(batch.column(idx)));
         }
     }
 
@@ -1454,10 +1471,255 @@ fn evaluate_scalar_function(
             };
             extract_variant_subpath_array(col.as_ref(), path.trim_start_matches("$."))
         }
+        "XXH3_64" | "YGGDRYL_XXH3_64" => {
+            if args.is_empty() {
+                return Err(Error::Config(format!(
+                    "function {upper} expects at least 1 argument, got 0"
+                )));
+            }
+            if args.len() == 1 {
+                let col = evaluate_scalar(&args[0], batch)?;
+                return Ok(Arc::new(crate::xxhash::hash_arrow_array_xxh3(
+                    col.as_ref(),
+                    0,
+                )?));
+            }
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(args.len());
+            let mut fields: Vec<Arc<Field>> = Vec::with_capacity(args.len());
+            for (idx, arg) in args.iter().enumerate() {
+                let c = evaluate_scalar(arg, batch)?;
+                fields.push(Arc::new(Field::new(
+                    format!("__xxh3_arg_{idx}"),
+                    c.data_type().clone(),
+                    true,
+                )));
+                cols.push(c);
+            }
+            let mut opts = RecordBatchOptions::new();
+            opts = opts.with_row_count(Some(nrows));
+            let tmp_batch = RecordBatch::try_new_with_options(
+                Arc::new(Schema::new(fields)),
+                cols,
+                &opts,
+            )
+            .map_err(|e| Error::Cache(format!("xxh3_64 composite batch build failed: {e}")))?;
+            Ok(Arc::new(crate::xxhash::hash_record_batch_rows_xxh3(
+                &tmp_batch, None, 0,
+            )?))
+        }
+        "XXH3_128" | "YGGDRYL_XXH3_128" => {
+            check_arg_count(&upper, args, 1)?;
+            let col = evaluate_scalar(&args[0], batch)?;
+            Ok(Arc::new(eval_array_bytes_map_to_string(
+                col.as_ref(),
+                nrows,
+                crate::xxhash::xxh3_128_hex,
+            )?))
+        }
+        "XXH64" | "YGGDRYL_XXH64" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(Error::Config(format!(
+                    "function {upper} expects 1 or 2 arguments, got {}",
+                    args.len()
+                )));
+            }
+            let col = evaluate_scalar(&args[0], batch)?;
+            let seed_col = if args.len() == 2 {
+                Some(evaluate_scalar(&args[1], batch)?)
+            } else {
+                None
+            };
+            Ok(Arc::new(eval_xxh64_array(
+                col.as_ref(),
+                seed_col.as_deref(),
+                nrows,
+            )?))
+        }
+        "UUID_V7" | "YGGDRYL_UUID_V7" => {
+            if args.len() > 1 {
+                return Err(Error::Config(format!(
+                    "function {upper} expects 0 or 1 arguments, got {}",
+                    args.len()
+                )));
+            }
+            if args.is_empty() {
+                let out: Vec<Option<String>> = (0..nrows)
+                    .map(|_| Some(crate::uuid_ext::uuid_v7_now().to_string()))
+                    .collect();
+                Ok(Arc::new(StringArray::from(out)))
+            } else {
+                let ts_col = evaluate_scalar(&args[0], batch)?;
+                let out: Vec<Option<String>> = (0..nrows)
+                    .map(|i| {
+                        extract_timestamp_ns_at(ts_col.as_ref(), i)
+                            .map(|ns| crate::uuid_ext::uuid_v7_from_timestamp_ns(ns).to_string())
+                    })
+                    .collect();
+                Ok(Arc::new(StringArray::from(out)))
+            }
+        }
+        "UUID_EVENT" | "YGGDRYL_UUID_EVENT" => {
+            if args.len() != 2 && args.len() != 3 {
+                return Err(Error::Config(format!(
+                    "function {upper} expects 2 or 3 arguments (ts_ns, [domain], payload), got {}",
+                    args.len()
+                )));
+            }
+            let ts_col = evaluate_scalar(&args[0], batch)?;
+            let (domain_col, payload_col) = if args.len() == 3 {
+                (
+                    Some(coerce_to_string_array(
+                        evaluate_scalar(&args[1], batch)?.as_ref(),
+                    )?),
+                    evaluate_scalar(&args[2], batch)?,
+                )
+            } else {
+                (None, evaluate_scalar(&args[1], batch)?)
+            };
+            Ok(Arc::new(eval_uuid_event_array(
+                ts_col.as_ref(),
+                domain_col.as_ref(),
+                payload_col.as_ref(),
+                nrows,
+            )?))
+        }
+        "UUID_TS_NS" | "YGGDRYL_UUID_TS_NS" => {
+            check_arg_count(&upper, args, 1)?;
+            let col = evaluate_scalar(&args[0], batch)?;
+            let out: Vec<Option<i64>> = (0..nrows)
+                .map(|i| {
+                    if col.is_null(i) {
+                        return None;
+                    }
+                    if let Some(u) = crate::uuid_ext::extract_uuid_at(col.as_ref(), i) {
+                        return crate::uuid_ext::extract_uuid_v7_timestamp_ns(&u);
+                    }
+                    None
+                })
+                .collect();
+            Ok(Arc::new(Int64Array::from(out)))
+        }
         _ => Err(Error::Config(format!(
             "unsupported scalar function '{name}' (note: aggregate functions require SELECT / GROUP BY)"
         ))),
     }
+}
+
+fn with_array_row_bytes<T>(
+    col: &dyn Array,
+    fallback_strings: Option<&StringArray>,
+    row: usize,
+    f: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if row >= col.len() || col.is_null(row) {
+        return None;
+    }
+    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
+        return Some(f(sa.value(row).as_bytes()));
+    }
+    if let Some(lsa) = col.as_any().downcast_ref::<LargeStringArray>() {
+        return Some(f(lsa.value(row).as_bytes()));
+    }
+    if let Some(ba) = col.as_any().downcast_ref::<BinaryArray>() {
+        return Some(f(ba.value(row)));
+    }
+    if let Some(lba) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+        return Some(f(lba.value(row)));
+    }
+    if let Some(fsb) = col.as_any().downcast_ref::<FixedSizeBinaryArray>() {
+        return Some(f(fsb.value(row)));
+    }
+    if let Some(fb) = fallback_strings {
+        if !fb.is_null(row) {
+            return Some(f(fb.value(row).as_bytes()));
+        }
+    }
+    None
+}
+
+fn array_needs_string_fallback(col: &dyn Array) -> bool {
+    !matches!(
+        col.data_type(),
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+    )
+}
+
+fn eval_array_bytes_map_to_string(
+    col: &dyn Array,
+    nrows: usize,
+    f: fn(&[u8]) -> String,
+) -> Result<StringArray> {
+    let fb = if array_needs_string_fallback(col) {
+        Some(coerce_to_string_array(col)?)
+    } else {
+        None
+    };
+    let out: Vec<Option<String>> = (0..nrows)
+        .map(|i| with_array_row_bytes(col, fb.as_ref(), i, f))
+        .collect();
+    Ok(StringArray::from(out))
+}
+
+fn eval_xxh64_array(
+    col: &dyn Array,
+    seed_col: Option<&dyn Array>,
+    nrows: usize,
+) -> Result<UInt64Array> {
+    let fb = if array_needs_string_fallback(col) {
+        Some(coerce_to_string_array(col)?)
+    } else {
+        None
+    };
+    let out: Vec<Option<u64>> = (0..nrows)
+        .map(|i| {
+            let seed = match seed_col {
+                Some(sc) => {
+                    if sc.is_null(i) {
+                        return None;
+                    }
+                    extract_i64_at(sc, i).unwrap_or(0) as u64
+                }
+                None => 0u64,
+            };
+            with_array_row_bytes(col, fb.as_ref(), i, |bytes| crate::xxhash::xxh64(bytes, seed))
+        })
+        .collect();
+    Ok(UInt64Array::from(out))
+}
+
+fn eval_uuid_event_array(
+    ts_col: &dyn Array,
+    domain_col: Option<&StringArray>,
+    payload_col: &dyn Array,
+    nrows: usize,
+) -> Result<StringArray> {
+    let fb = if array_needs_string_fallback(payload_col) {
+        Some(coerce_to_string_array(payload_col)?)
+    } else {
+        None
+    };
+    let out: Vec<Option<String>> = (0..nrows)
+        .map(|i| {
+            let ts_ns = extract_timestamp_ns_at(ts_col, i)?;
+            let dom = match domain_col {
+                Some(dc) => {
+                    if dc.is_null(i) {
+                        return None;
+                    }
+                    dc.value(i)
+                }
+                None => "event",
+            };
+            with_array_row_bytes(payload_col, fb.as_ref(), i, |bytes| {
+                crate::uuid_ext::uuid_for_event(ts_ns, dom, bytes).to_string()
+            })
+        })
+        .collect();
+    Ok(StringArray::from(out))
 }
 
 fn check_arg_count(fname: &str, args: &[Expression], expected: usize) -> Result<()> {
@@ -2995,6 +3257,28 @@ fn filter_stream_non_empty(input: RecordBatchStream, predicate: Expression) -> R
     }))
 }
 
+fn resolve_projected_output_name(proj: &Expression, schema: &Schema) -> String {
+    if let Expression::Column { name } = proj {
+        if let Some(orig) = schema
+            .fields()
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(name))
+        {
+            if let Some(unqual) = orig.metadata().get(JOIN_UNQUALIFIED_META_KEY) {
+                return unqual.clone();
+            }
+        }
+        if let Some((prefix, rest)) = name.split_once('.') {
+            if !rest.is_empty()
+                && crate::table::schema_ops::resolve_column_index(schema, prefix).is_none()
+            {
+                return rest.to_string();
+            }
+        }
+    }
+    proj.output_name()
+}
+
 fn project_batch(batch: &RecordBatch, projections: &[Expression]) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(projections.len().max(1));
@@ -3005,12 +3289,30 @@ fn project_batch(batch: &RecordBatch, projections: &[Expression]) -> Result<Reco
         if matches!(proj, Expression::Wildcard) {
             for (idx, f) in schema.fields().iter().enumerate() {
                 cols.push(Arc::clone(batch.column(idx)));
-                fields.push(Arc::clone(f));
+                if let Some(unqual) = f.metadata().get(JOIN_UNQUALIFIED_META_KEY) {
+                    let count = used_names.entry(unqual.clone()).or_insert(0);
+                    let col_name = if *count == 0 {
+                        unqual.clone()
+                    } else {
+                        format!("{unqual}_{count}")
+                    };
+                    *count += 1;
+                    let mut clean_meta = f.metadata().clone();
+                    clean_meta.remove(JOIN_UNQUALIFIED_META_KEY);
+                    fields.push(Arc::new(
+                        Field::new(&col_name, f.data_type().clone(), f.is_nullable())
+                            .with_metadata(clean_meta),
+                    ));
+                } else {
+                    let count = used_names.entry(f.name().clone()).or_insert(0);
+                    *count += 1;
+                    fields.push(Arc::clone(f));
+                }
             }
             continue;
         }
         let arr = evaluate_scalar(proj, batch)?;
-        let base_name = proj.output_name();
+        let base_name = resolve_projected_output_name(proj, schema.as_ref());
         let count = used_names.entry(base_name.clone()).or_insert(0);
         let col_name = if *count == 0 {
             base_name
@@ -3030,10 +3332,14 @@ fn project_batch(batch: &RecordBatch, projections: &[Expression]) -> Result<Reco
                 .iter()
                 .find(|f| f.name().eq_ignore_ascii_case(name))
             {
-                let mut f = orig.as_ref().clone();
-                f = Field::new(&col_name, arr.data_type().clone(), orig.is_nullable() || arr.null_count() > 0)
-                    .with_metadata(f.metadata().clone());
-                f
+                let mut clean_meta = orig.metadata().clone();
+                clean_meta.remove(JOIN_UNQUALIFIED_META_KEY);
+                Field::new(
+                    &col_name,
+                    arr.data_type().clone(),
+                    orig.is_nullable() || arr.null_count() > 0,
+                )
+                .with_metadata(clean_meta)
             } else {
                 Field::new(&col_name, arr.data_type().clone(), true)
             }
@@ -3137,7 +3443,12 @@ fn execute_select_plan(
 ) -> Result<RawPlanOutput> {
     // Chain nested `FROM (SELECT ...)` subquery if present
     let mut stream = match &select.from {
-        Some(from_expr) if !matches!(from_expr.as_ref(), Expression::TableRef { .. }) => {
+        Some(from_expr)
+            if !matches!(
+                from_expr.as_ref(),
+                Expression::TableRef { .. } | Expression::Join(_)
+            ) =>
+        {
             build_raw_execution_stream(from_expr, input, Arc::clone(&input_schema))?.0
         }
         _ => input,
@@ -4179,9 +4490,12 @@ async fn execute_grouped_aggregate_select(
     let mut inter_cols: Vec<ArrayRef> = Vec::with_capacity(group_keys.len() + agg_specs.len());
 
     for (k_i, col_name) in key_col_names.iter().enumerate() {
+        let orig_field = input_schema
+            .fields()
+            .iter()
+            .find(|f| f.name().eq_ignore_ascii_case(col_name));
         let dt = key_types[k_i].clone().unwrap_or_else(|| {
-            input_schema
-                .field_with_name(col_name)
+            orig_field
                 .map(|f| f.data_type().clone())
                 .unwrap_or(DataType::Utf8)
         });
@@ -4190,7 +4504,11 @@ async fn execute_grouped_aggregate_select(
             .map(|kv| kv[k_i].clone())
             .collect();
         let arr = literals_to_typed_array(&col_lits, &dt)?;
-        inter_fields.push(Arc::new(Field::new(col_name, arr.data_type().clone(), true)));
+        let mut fld = Field::new(col_name, arr.data_type().clone(), true);
+        if let Some(of) = orig_field {
+            fld = fld.with_metadata(of.metadata().clone());
+        }
+        inter_fields.push(Arc::new(fld));
         inter_cols.push(arr);
     }
 
@@ -4438,4 +4756,1338 @@ fn rewrite_expr_aggregates(
         }
         other => Ok(other.clone()),
     }
+}
+
+// =============================================================================
+// 6. Portable URI-Native SQL (`SELECT` / `JOIN`) & DML (`WRITE INTO` / `MERGE INTO`) Executor
+// =============================================================================
+
+/// Executes any URI-native SQL `SELECT` (including multi-URI `JOIN`s across arbitrary formats &
+/// compression codecs), `WRITE INTO`, `INSERT [OVERWRITE] INTO`, `CREATE [OR REPLACE] TABLE ... AS SELECT`,
+/// `COPY ... TO`, or `MERGE INTO` statement asynchronously.
+///
+/// Portable across both native and `wasm32-wasip1` targets (and on native targets automatically
+/// delegates advanced DuckDB-only analytical syntax such as `WITH`, `OVER (...)`, `QUALIFY`, `PIVOT`,
+/// or `UNION` to [`crate::duckdb_ext::YggdrylDuckDb::execute_sql_smart`]).
+pub async fn execute_uri_sql(sql: &str) -> Result<SqlDmlOutcome> {
+    let parsed = match Expression::parse_sql(sql) {
+        Ok(expr) => expr,
+        Err(_parse_err) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                return crate::duckdb_ext::YggdrylDuckDb::global()?
+                    .execute_sql_smart(sql)
+                    .await;
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(_parse_err);
+            }
+        }
+    };
+
+    match parsed {
+        Expression::Select(sel) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if raw_sql_requires_duckdb_analytics(sql) {
+                    return crate::duckdb_ext::YggdrylDuckDb::global()?
+                        .execute_sql_smart(sql)
+                        .await;
+                }
+            }
+            let batches = execute_portable_select(&sel).await?;
+            Ok(SqlDmlOutcome::from_query_batches(batches))
+        }
+        Expression::WriteInto(w) => {
+            let source_batches =
+                evaluate_dml_query_batches(&w.query, w.raw_query_sql.as_deref()).await?;
+            apply_write_into_batches(&w, source_batches).await
+        }
+        Expression::MergeInto(m) => {
+            let source_batches = match &m.source {
+                MergeSource::Uri { uri } => {
+                    use crate::table::{BaseTable, Table, TableReadOptions};
+                    let tbl = Table::open(uri.as_str()).await?;
+                    let mut b = tbl.read_batches(&TableReadOptions::default()).await?;
+                    if b.is_empty() {
+                        if let Ok(sch) = tbl.schema().await {
+                            if !sch.fields().is_empty() {
+                                b.push(RecordBatch::new_empty(sch));
+                            }
+                        }
+                    }
+                    b
+                }
+                MergeSource::Query {
+                    query,
+                    raw_query_sql,
+                } => evaluate_dml_query_batches(query, raw_query_sql.as_deref()).await?,
+            };
+            apply_merge_into_batches(&m, source_batches).await
+        }
+        Expression::View(v) => {
+            if let Expression::Select(sel) = *v.query {
+                let batches = execute_portable_select(&sel).await?;
+                Ok(SqlDmlOutcome::from_query_batches(batches))
+            } else {
+                Err(Error::Config(
+                    "CREATE VIEW query must be a SELECT statement".to_string(),
+                ))
+            }
+        }
+        other => Err(Error::Config(format!(
+            "execute_uri_sql expected SELECT, WRITE INTO, INSERT INTO, COPY, CREATE TABLE AS, or MERGE INTO; got '{}'",
+            other.expr_kind()
+        ))),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn raw_sql_requires_duckdb_analytics(sql: &str) -> bool {
+    let upper = sql.to_ascii_uppercase();
+    for kw in [
+        "WITH ",
+        " OVER(",
+        " OVER (",
+        " WINDOW ",
+        " QUALIFY ",
+        " PIVOT ",
+        " UNPIVOT ",
+        " UNION ",
+        " INTERSECT ",
+        " EXCEPT ",
+    ] {
+        if upper.contains(kw) {
+            return true;
+        }
+    }
+    false
+}
+
+async fn evaluate_dml_query_batches(
+    query: &Expression,
+    raw_query_sql: Option<&str>,
+) -> Result<Vec<RecordBatch>> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = raw_query_sql;
+    if let Expression::Select(sel) = query {
+        let is_placeholder_empty = sel.projections.is_empty() && sel.from.is_none();
+        if !is_placeholder_empty {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(raw) = raw_query_sql {
+                if raw_sql_requires_duckdb_analytics(raw) {
+                    return crate::duckdb_ext::YggdrylDuckDb::global()?.query_arrow_batches(raw);
+                }
+            }
+            return execute_portable_select(sel).await;
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(raw) = raw_query_sql {
+        return crate::duckdb_ext::YggdrylDuckDb::global()?.query_arrow_batches(raw);
+    }
+    Err(Error::Config(
+        "unsupported DML subquery on target without DuckDB analytical engine".to_string(),
+    ))
+}
+
+/// Shared storage writer for `WRITE INTO`, `INSERT [OVERWRITE] INTO`, `CREATE [OR REPLACE] TABLE ... AS SELECT`, and `COPY ... TO`.
+pub async fn apply_write_into_batches(
+    write_expr: &WriteIntoExpr,
+    batches: Vec<RecordBatch>,
+) -> Result<SqlDmlOutcome> {
+    use crate::table::{BaseTable, Table, TableWriteOptions};
+
+    let tbl = Table::open(write_expr.target_uri.as_str()).await?;
+    let mut opts = TableWriteOptions {
+        mode: write_expr.mode,
+        by: write_expr.by.clone(),
+        ..Default::default()
+    };
+    if write_expr.target_uri.contains('#') || write_expr.target_uri.contains("sheet=") {
+        if let Ok(u) = crate::uri::URI::try_from(write_expr.target_uri.as_str()) {
+            if let Some(sh) = crate::table::resolve_excel_sheet_from_uri(&u, None) {
+                opts = opts.with_excel_sheet(sh);
+            }
+        }
+    }
+    let report = tbl.write_batches(batches, &opts).await?;
+    Ok(SqlDmlOutcome {
+        batches: Vec::new(),
+        write_report: Some(report),
+        target_uri: Some(write_expr.target_uri.clone()),
+        rows_deleted: 0,
+    })
+}
+
+/// Shared storage & vectorized clause executor for `MERGE INTO '<target_uri>' ...`.
+pub async fn apply_merge_into_batches(
+    merge: &MergeIntoExpr,
+    source_batches: Vec<RecordBatch>,
+) -> Result<SqlDmlOutcome> {
+    use crate::table::{BaseTable, Table, TableReadOptions, TableWriteOptions, TableWriteReport};
+
+    // Fast path: standard full upsert (`ON t.k = s.k WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *`)
+    // delegates directly to `BaseTable::write_batches(..., &TableWriteOptions::merge_by(by))`!
+    if merge.is_standard_full_upsert() {
+        let by = merge
+            .by_selector()
+            .ok_or_else(|| Error::Config("MERGE INTO requires ON equi-join keys".to_string()))?;
+        let tbl = Table::open(merge.target_uri.as_str()).await?;
+        let mut opts = TableWriteOptions::merge_by(by);
+        if merge.target_uri.contains('#') || merge.target_uri.contains("sheet=") {
+            if let Ok(u) = crate::uri::URI::try_from(merge.target_uri.as_str()) {
+                if let Some(sh) = crate::table::resolve_excel_sheet_from_uri(&u, None) {
+                    opts = opts.with_excel_sheet(sh);
+                }
+            }
+        }
+        let report = tbl.write_batches(source_batches, &opts).await?;
+        return Ok(SqlDmlOutcome {
+            batches: Vec::new(),
+            write_report: Some(report),
+            target_uri: Some(merge.target_uri.clone()),
+            rows_deleted: 0,
+        });
+    }
+
+    // General multi-clause ANSI `MERGE INTO` path (`WHEN MATCHED [AND cond] THEN UPDATE SET col = expr | DELETE`,
+    // `WHEN NOT MATCHED [AND cond] THEN INSERT (cols...) VALUES (exprs...) | INSERT *`)!
+    let tbl = Table::open(merge.target_uri.as_str()).await?;
+    let existing_batches = tbl.read_batches(&TableReadOptions::default()).await?;
+
+    let non_empty_src: Vec<RecordBatch> = source_batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .cloned()
+        .collect();
+    let src_schema = source_batches
+        .first()
+        .map(|b| b.schema())
+        .unwrap_or_else(|| Arc::new(Schema::empty()));
+    let source_batch = if non_empty_src.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&src_schema))
+    } else if non_empty_src.len() == 1 {
+        non_empty_src.into_iter().next().unwrap()
+    } else {
+        concat_batches(&src_schema, &non_empty_src)
+            .map_err(|e| Error::Cache(format!("MERGE source concat failed: {e}")))?
+    };
+
+    let target_schema_opt = if let Some(first) = existing_batches.first() {
+        Some(first.schema())
+    } else {
+        tbl.schema().await.ok().filter(|s| !s.fields().is_empty())
+    };
+
+    let mut working_target_schema = match target_schema_opt {
+        Some(s) => s,
+        None => infer_initial_merge_target_schema(merge, &source_batch)?,
+    };
+
+    let target_batch = if existing_batches.is_empty() {
+        RecordBatch::new_empty(Arc::clone(&working_target_schema))
+    } else if existing_batches.len() == 1 {
+        crate::table::align_existing_batch_to_schema(&existing_batches[0], &working_target_schema)?
+    } else {
+        let mut aligned = Vec::with_capacity(existing_batches.len());
+        for eb in &existing_batches {
+            aligned.push(crate::table::align_existing_batch_to_schema(
+                eb,
+                &working_target_schema,
+            )?);
+        }
+        concat_batches(&working_target_schema, &aligned)
+            .map_err(|e| Error::Cache(format!("MERGE target concat failed: {e}")))?
+    };
+
+    let nt = target_batch.num_rows();
+    let ns = source_batch.num_rows();
+    let t_alias = merge.target_alias.as_deref().unwrap_or("__target");
+    let s_alias = merge.source_alias.as_deref().unwrap_or("__source");
+
+    // 1. Match `(target_idx, source_idx)` pairs using `merge.on` (with O(N+M) hash probe on `merge.join_keys` when available)
+    let matched_pairs = find_merge_matched_pairs(
+        &target_batch,
+        &source_batch,
+        t_alias,
+        s_alias,
+        &merge.on,
+        &merge.join_keys,
+        merge.pure_equi_on,
+    )?;
+
+    let mut source_matched = vec![false; ns];
+    let mut first_match_for_target: HashMap<usize, usize> = HashMap::new();
+    for &(ti, si) in &matched_pairs {
+        source_matched[si] = true;
+        first_match_for_target.entry(ti).or_insert(si);
+    }
+
+    // Mutable column cell matrix for existing target rows (allows arbitrary multi-clause updates + deletions)
+    let mut added_columns: Vec<String> = Vec::new();
+    let mut target_deleted = vec![false; nt];
+    let mut target_cols: Vec<ArrayRef> = target_batch.columns().to_vec();
+    let mut rows_updated = 0u64;
+    let mut rows_deleted = 0u64;
+
+    if !first_match_for_target.is_empty() && !merge.when_matched.is_empty() {
+        let mut matched_t_idx: Vec<usize> = first_match_for_target.keys().copied().collect();
+        matched_t_idx.sort_unstable();
+        let matched_s_idx: Vec<usize> = matched_t_idx
+            .iter()
+            .map(|ti| first_match_for_target[ti])
+            .collect();
+
+        let pair_batch = build_aliased_pair_batch(
+            &target_batch,
+            t_alias,
+            &matched_t_idx,
+            &source_batch,
+            s_alias,
+            &matched_s_idx,
+        )?;
+        let np = matched_t_idx.len();
+        let mut pair_handled = vec![false; np];
+
+        // Convert target columns into `Vec<Vec<LiteralValue>>` only when at least one row is updated
+        let mut col_lits_opt: Option<Vec<Vec<LiteralValue>>> = None;
+
+        for wm in &merge.when_matched {
+            let mask_opt = match &wm.predicate {
+                Some(pred) => Some(evaluate_boolean_mask(pred, &pair_batch)?),
+                None => None,
+            };
+            let mut active_pair_positions = Vec::new();
+            for (p, &is_handled) in pair_handled.iter().enumerate().take(np) {
+                if is_handled {
+                    continue;
+                }
+                let ok = match &mask_opt {
+                    Some(m) => !m.is_null(p) && m.value(p),
+                    None => true,
+                };
+                if ok {
+                    active_pair_positions.push(p);
+                }
+            }
+            if active_pair_positions.is_empty() {
+                continue;
+            }
+
+            match &wm.action {
+                MergeMatchedAction::Delete => {
+                    for &p in &active_pair_positions {
+                        pair_handled[p] = true;
+                        let ti = matched_t_idx[p];
+                        if !target_deleted[ti] {
+                            target_deleted[ti] = true;
+                            rows_deleted += 1;
+                        }
+                    }
+                }
+                MergeMatchedAction::UpdateAll => {
+                    let col_lits = col_lits_opt.get_or_insert_with(|| {
+                        target_cols
+                            .iter()
+                            .map(|c| (0..nt).map(|r| extract_literal_at(c.as_ref(), r)).collect())
+                            .collect()
+                    });
+                    for (s_col_idx, sf) in source_batch.schema().fields().iter().enumerate() {
+                        let t_col_idx = match crate::table::resolve_column_index(
+                            &working_target_schema,
+                            sf.name(),
+                        ) {
+                            Some(idx) => idx,
+                            None => {
+                                let mut fields = working_target_schema.fields().to_vec();
+                                fields.push(Arc::new(Field::new(
+                                    sf.name(),
+                                    sf.data_type().clone(),
+                                    true,
+                                )));
+                                working_target_schema = Arc::new(Schema::new_with_metadata(
+                                    fields,
+                                    working_target_schema.metadata().clone(),
+                                ));
+                                added_columns.push(sf.name().clone());
+                                col_lits.push(vec![LiteralValue::Null; nt]);
+                                col_lits.len() - 1
+                            }
+                        };
+                        let s_arr = source_batch.column(s_col_idx);
+                        for &p in &active_pair_positions {
+                            let ti = matched_t_idx[p];
+                            let si = matched_s_idx[p];
+                            col_lits[t_col_idx][ti] = extract_literal_at(s_arr.as_ref(), si);
+                        }
+                    }
+                    for &p in &active_pair_positions {
+                        pair_handled[p] = true;
+                        rows_updated += 1;
+                    }
+                }
+                MergeMatchedAction::UpdateSet { assignments } => {
+                    let col_lits = col_lits_opt.get_or_insert_with(|| {
+                        target_cols
+                            .iter()
+                            .map(|c| (0..nt).map(|r| extract_literal_at(c.as_ref(), r)).collect())
+                            .collect()
+                    });
+                    for (col_name, val_expr) in assignments {
+                        let eval_arr = evaluate_scalar(val_expr, &pair_batch)?;
+                        let t_col_idx = match crate::table::resolve_column_index(
+                            &working_target_schema,
+                            col_name,
+                        ) {
+                            Some(idx) => idx,
+                            None => {
+                                let mut fields = working_target_schema.fields().to_vec();
+                                fields.push(Arc::new(Field::new(
+                                    col_name,
+                                    eval_arr.data_type().clone(),
+                                    true,
+                                )));
+                                working_target_schema = Arc::new(Schema::new_with_metadata(
+                                    fields,
+                                    working_target_schema.metadata().clone(),
+                                ));
+                                added_columns.push(col_name.clone());
+                                col_lits.push(vec![LiteralValue::Null; nt]);
+                                col_lits.len() - 1
+                            }
+                        };
+                        let dst_dt = working_target_schema.field(t_col_idx).data_type().clone();
+                        let casted = cast_array_flexible(&eval_arr, &dst_dt)?;
+                        for &p in &active_pair_positions {
+                            let ti = matched_t_idx[p];
+                            col_lits[t_col_idx][ti] = extract_literal_at(casted.as_ref(), p);
+                        }
+                    }
+                    for &p in &active_pair_positions {
+                        pair_handled[p] = true;
+                        rows_updated += 1;
+                    }
+                }
+            }
+        }
+
+        if let Some(col_lits) = col_lits_opt {
+            let mut rebuilt_cols = Vec::with_capacity(working_target_schema.fields().len());
+            for (c_idx, fld) in working_target_schema.fields().iter().enumerate() {
+                rebuilt_cols.push(literals_to_typed_array(&col_lits[c_idx], fld.data_type())?);
+            }
+            target_cols = rebuilt_cols;
+        }
+    }
+
+    // Rebuild surviving target batch (excluding `target_deleted` rows)
+    let surviving_t_indices: Vec<u32> = (0..nt)
+        .filter(|&ti| !target_deleted[ti])
+        .map(|ti| ti as u32)
+        .collect();
+    let mut final_batches: Vec<RecordBatch> = Vec::new();
+    if !surviving_t_indices.is_empty() {
+        let mut opts = RecordBatchOptions::new();
+        opts = opts.with_row_count(Some(nt));
+        let updated_full_target = RecordBatch::try_new_with_options(
+            Arc::clone(&working_target_schema),
+            target_cols,
+            &opts,
+        )
+        .map_err(|e| Error::Cache(format!("MERGE updated target rebuild failed: {e}")))?;
+        let kept = take_record_batch(&updated_full_target, &UInt32Array::from(surviving_t_indices))
+            .map_err(|e| Error::Cache(format!("MERGE delete take failed: {e}")))?;
+        if kept.num_rows() > 0 {
+            final_batches.push(kept);
+        }
+    }
+
+    // 2. Evaluate `WHEN NOT MATCHED` clauses on unmatched source rows
+    let unmatched_s_idx: Vec<usize> = (0..ns).filter(|&si| !source_matched[si]).collect();
+    let mut rows_inserted = 0u64;
+
+    if !unmatched_s_idx.is_empty() && !merge.when_not_matched.is_empty() {
+        let unmatched_src_batch =
+            build_single_aliased_batch(&source_batch, Some(s_alias), Some(&unmatched_s_idx))?;
+        let nu = unmatched_s_idx.len();
+        let mut unhandled = vec![true; nu];
+
+        for wnm in &merge.when_not_matched {
+            let mask_opt = match &wnm.predicate {
+                Some(pred) => Some(evaluate_boolean_mask(pred, &unmatched_src_batch)?),
+                None => None,
+            };
+            let mut active_u_indices: Vec<u32> = Vec::new();
+            for (u, is_unhandled) in unhandled.iter_mut().enumerate().take(nu) {
+                if !*is_unhandled {
+                    continue;
+                }
+                let ok = match &mask_opt {
+                    Some(m) => !m.is_null(u) && m.value(u),
+                    None => true,
+                };
+                if ok {
+                    *is_unhandled = false;
+                    active_u_indices.push(u as u32);
+                }
+            }
+            if active_u_indices.is_empty() {
+                continue;
+            }
+
+            let active_arr = UInt32Array::from(active_u_indices);
+            let sub_unmatched = take_record_batch(&unmatched_src_batch, &active_arr)
+                .map_err(|e| Error::Cache(format!("MERGE unmatched take failed: {e}")))?;
+            let sub_raw_indices: Vec<u32> = active_arr
+                .values()
+                .iter()
+                .map(|&u| unmatched_s_idx[u as usize] as u32)
+                .collect();
+            let sub_raw_src = take_record_batch(&source_batch, &UInt32Array::from(sub_raw_indices))
+                .map_err(|e| Error::Cache(format!("MERGE raw unmatched take failed: {e}")))?;
+
+            match &wnm.action {
+                MergeNotMatchedAction::InsertAll => {
+                    let evo = crate::table::evolve_and_align_batch(
+                        &working_target_schema,
+                        &sub_raw_src,
+                        true,
+                        true,
+                    )?;
+                    if !evo.added_columns.is_empty() {
+                        working_target_schema = Arc::clone(&evo.evolved_schema);
+                        added_columns.extend(evo.added_columns);
+                        for fb in &mut final_batches {
+                            *fb = crate::table::align_existing_batch_to_schema(
+                                fb,
+                                &working_target_schema,
+                            )?;
+                        }
+                    }
+                    rows_inserted += evo.aligned_batch.num_rows() as u64;
+                    final_batches.push(evo.aligned_batch);
+                }
+                MergeNotMatchedAction::InsertValues { columns, values } => {
+                    let n_ins = sub_unmatched.num_rows();
+                    let eff_cols: Vec<String> = if columns.is_empty() {
+                        working_target_schema
+                            .fields()
+                            .iter()
+                            .take(values.len())
+                            .map(|f| f.name().clone())
+                            .collect()
+                    } else {
+                        columns.clone()
+                    };
+                    if eff_cols.len() != values.len() {
+                        return Err(Error::Config(format!(
+                            "MERGE INSERT column count ({}) does not match VALUES count ({})",
+                            eff_cols.len(),
+                            values.len()
+                        )));
+                    }
+                    let mut evaluated_map: Vec<(String, ArrayRef)> =
+                        Vec::with_capacity(values.len());
+                    for (cname, vexpr) in eff_cols.into_iter().zip(values.iter()) {
+                        let arr = evaluate_scalar(vexpr, &sub_unmatched)?;
+                        if crate::table::resolve_column_index(&working_target_schema, &cname)
+                            .is_none()
+                        {
+                            let mut fields = working_target_schema.fields().to_vec();
+                            fields.push(Arc::new(Field::new(
+                                &cname,
+                                arr.data_type().clone(),
+                                true,
+                            )));
+                            working_target_schema = Arc::new(Schema::new_with_metadata(
+                                fields,
+                                working_target_schema.metadata().clone(),
+                            ));
+                            added_columns.push(cname.clone());
+                            for fb in &mut final_batches {
+                                *fb = crate::table::align_existing_batch_to_schema(
+                                    fb,
+                                    &working_target_schema,
+                                )?;
+                            }
+                        }
+                        evaluated_map.push((cname, arr));
+                    }
+
+                    let mut ins_cols: Vec<ArrayRef> =
+                        Vec::with_capacity(working_target_schema.fields().len());
+                    for tf in working_target_schema.fields() {
+                        if let Some((_, raw_arr)) = evaluated_map
+                            .iter()
+                            .find(|(c, _)| c.eq_ignore_ascii_case(tf.name()))
+                        {
+                            ins_cols.push(cast_array_flexible_with_field(
+                                raw_arr,
+                                tf.data_type(),
+                                Some(tf.as_ref()),
+                                None,
+                            )?);
+                        } else {
+                            ins_cols.push(crate::table::create_missing_column_fill(
+                                tf.as_ref(),
+                                n_ins,
+                            )?);
+                        }
+                    }
+                    let mut iopts = RecordBatchOptions::new();
+                    iopts = iopts.with_row_count(Some(n_ins));
+                    let ins_batch = RecordBatch::try_new_with_options(
+                        Arc::clone(&working_target_schema),
+                        ins_cols,
+                        &iopts,
+                    )
+                    .map_err(|e| Error::Cache(format!("MERGE INSERT batch build failed: {e}")))?;
+                    rows_inserted += n_ins as u64;
+                    final_batches.push(ins_batch);
+                }
+            }
+        }
+    }
+
+    if final_batches.is_empty() && !working_target_schema.fields().is_empty() {
+        final_batches.push(RecordBatch::new_empty(Arc::clone(&working_target_schema)));
+    }
+
+    let mut write_opts = TableWriteOptions::overwrite();
+    if merge.target_uri.contains('#') || merge.target_uri.contains("sheet=") {
+        if let Ok(u) = crate::uri::URI::try_from(merge.target_uri.as_str()) {
+            if let Some(sh) = crate::table::resolve_excel_sheet_from_uri(&u, None) {
+                write_opts = write_opts.with_excel_sheet(sh);
+            }
+        }
+    }
+    let raw_rep = tbl.write_batches(final_batches, &write_opts).await?;
+    let report = TableWriteReport {
+        rows_written: raw_rep.rows_written,
+        batches_written: raw_rep.batches_written,
+        files_written: raw_rep.files_written,
+        created_table: raw_rep.created_table,
+        added_columns,
+        casted_columns: raw_rep.casted_columns,
+        rows_inserted,
+        rows_updated,
+        rows_deleted,
+        rows_skipped: (ns as u64).saturating_sub(rows_inserted + rows_updated + rows_deleted),
+    };
+
+    Ok(SqlDmlOutcome {
+        batches: Vec::new(),
+        write_report: Some(report),
+        target_uri: Some(merge.target_uri.clone()),
+        rows_deleted,
+    })
+}
+
+fn infer_initial_merge_target_schema(
+    merge: &MergeIntoExpr,
+    source_batch: &RecordBatch,
+) -> Result<Arc<Schema>> {
+    for wnm in &merge.when_not_matched {
+        if let MergeNotMatchedAction::InsertValues { columns, values } = &wnm.action {
+            if !columns.is_empty() && columns.len() == values.len() {
+                let s_alias = merge.source_alias.as_deref().unwrap_or("__source");
+                let sample = build_single_aliased_batch(source_batch, Some(s_alias), None)?;
+                let mut fields = Vec::with_capacity(columns.len());
+                for (cname, vexpr) in columns.iter().zip(values.iter()) {
+                    let arr = evaluate_scalar(vexpr, &sample)?;
+                    let dt = if matches!(arr.data_type(), DataType::Null) {
+                        DataType::Utf8
+                    } else {
+                        arr.data_type().clone()
+                    };
+                    fields.push(Field::new(cname, dt, true));
+                }
+                return Ok(Arc::new(Schema::new(fields)));
+            }
+        }
+    }
+    if !source_batch.schema().fields().is_empty() {
+        return Ok(source_batch.schema());
+    }
+    Err(Error::Config(
+        "cannot infer MERGE INTO target schema from empty source and non-existent target"
+            .to_string(),
+    ))
+}
+
+fn find_merge_matched_pairs(
+    target_batch: &RecordBatch,
+    source_batch: &RecordBatch,
+    t_alias: &str,
+    s_alias: &str,
+    on_expr: &Expression,
+    join_keys: &[(String, String)],
+    pure_equi_on: bool,
+) -> Result<Vec<(usize, usize)>> {
+    let nt = target_batch.num_rows();
+    let ns = source_batch.num_rows();
+    if nt == 0 || ns == 0 {
+        return Ok(Vec::new());
+    }
+
+    // Fast O(N + M) hash probe when at least one equi-join key pair `(t_col, s_col)` was extracted!
+    if !join_keys.is_empty() {
+        let t_sch = target_batch.schema();
+        let s_sch = source_batch.schema();
+        let mut t_key_cols = Vec::with_capacity(join_keys.len());
+        let mut s_key_cols = Vec::with_capacity(join_keys.len());
+        let mut all_resolved = true;
+        for (tk, sk) in join_keys {
+            match (
+                crate::table::resolve_column_index(&t_sch, tk),
+                crate::table::resolve_column_index(&s_sch, sk),
+            ) {
+                (Some(ti), Some(si)) => {
+                    t_key_cols.push(target_batch.column(ti));
+                    s_key_cols.push(source_batch.column(si));
+                }
+                _ => {
+                    all_resolved = false;
+                    break;
+                }
+            }
+        }
+
+        if all_resolved {
+            let mut src_hash: HashMap<String, Vec<usize>> = HashMap::with_capacity(ns);
+            let mut sig = String::with_capacity(48);
+            for si in 0..ns {
+                if s_key_cols.iter().any(|c| c.is_null(si)) {
+                    continue;
+                }
+                sig.clear();
+                for c in &s_key_cols {
+                    append_join_key_sig(&mut sig, c.as_ref(), si);
+                    sig.push('\x1F');
+                }
+                src_hash.entry(sig.clone()).or_default().push(si);
+            }
+
+            let mut candidate_t = Vec::new();
+            let mut candidate_s = Vec::new();
+            for ti in 0..nt {
+                if t_key_cols.iter().any(|c| c.is_null(ti)) {
+                    continue;
+                }
+                sig.clear();
+                for c in &t_key_cols {
+                    append_join_key_sig(&mut sig, c.as_ref(), ti);
+                    sig.push('\x1F');
+                }
+                if let Some(matches) = src_hash.get(&sig) {
+                    for &si in matches {
+                        candidate_t.push(ti);
+                        candidate_s.push(si);
+                    }
+                }
+            }
+
+            if pure_equi_on || candidate_t.is_empty() {
+                return Ok(candidate_t.into_iter().zip(candidate_s).collect());
+            }
+
+            let pair_batch = build_aliased_pair_batch(
+                target_batch,
+                t_alias,
+                &candidate_t,
+                source_batch,
+                s_alias,
+                &candidate_s,
+            )?;
+            let mask = evaluate_boolean_mask(on_expr, &pair_batch)?;
+            let mut verified = Vec::new();
+            for i in 0..candidate_t.len() {
+                if !mask.is_null(i) && mask.value(i) {
+                    verified.push((candidate_t[i], candidate_s[i]));
+                }
+            }
+            return Ok(verified);
+        }
+    }
+
+    // Fallback nested-loop evaluation for arbitrary non-equi `ON` conditions
+    let mut cand_t = Vec::with_capacity(nt * ns);
+    let mut cand_s = Vec::with_capacity(nt * ns);
+    for ti in 0..nt {
+        for si in 0..ns {
+            cand_t.push(ti);
+            cand_s.push(si);
+        }
+    }
+    let pair_batch =
+        build_aliased_pair_batch(target_batch, t_alias, &cand_t, source_batch, s_alias, &cand_s)?;
+    let mask = evaluate_boolean_mask(on_expr, &pair_batch)?;
+    let mut out = Vec::new();
+    for i in 0..cand_t.len() {
+        if !mask.is_null(i) && mask.value(i) {
+            out.push((cand_t[i], cand_s[i]));
+        }
+    }
+    Ok(out)
+}
+
+fn build_single_aliased_batch(
+    batch: &RecordBatch,
+    alias: Option<&str>,
+    row_indices: Option<&[usize]>,
+) -> Result<RecordBatch> {
+    let taken = match row_indices {
+        Some(idxs) => {
+            let u32_arr = UInt32Array::from(idxs.iter().map(|&i| i as u32).collect::<Vec<_>>());
+            take_record_batch(batch, &u32_arr)
+                .map_err(|e| Error::Cache(format!("aliased take_record_batch failed: {e}")))?
+        }
+        None => batch.clone(),
+    };
+    let Some(a) = alias else {
+        return Ok(taken);
+    };
+    let sch = taken.schema();
+    let mut fields = Vec::with_capacity(sch.fields().len());
+    for f in sch.fields() {
+        let mut meta = f.metadata().clone();
+        meta.insert(JOIN_UNQUALIFIED_META_KEY.to_string(), f.name().clone());
+        fields.push(Arc::new(
+            Field::new(format!("{a}.{}", f.name()), f.data_type().clone(), true)
+                .with_metadata(meta),
+        ));
+    }
+    let mut opts = RecordBatchOptions::new();
+    opts = opts.with_row_count(Some(taken.num_rows()));
+    RecordBatch::try_new_with_options(
+        Arc::new(Schema::new_with_metadata(fields, sch.metadata().clone())),
+        taken.columns().to_vec(),
+        &opts,
+    )
+    .map_err(|e| Error::Cache(format!("build_single_aliased_batch failed: {e}")))
+}
+
+fn build_aliased_pair_batch(
+    left: &RecordBatch,
+    left_alias: &str,
+    left_indices: &[usize],
+    right: &RecordBatch,
+    right_alias: &str,
+    right_indices: &[usize],
+) -> Result<RecordBatch> {
+    let n = left_indices.len().min(right_indices.len());
+    let l_idx = UInt32Array::from(left_indices[..n].iter().map(|&i| i as u32).collect::<Vec<_>>());
+    let r_idx = UInt32Array::from(
+        right_indices[..n]
+            .iter()
+            .map(|&i| i as u32)
+            .collect::<Vec<_>>(),
+    );
+    let mut fields = Vec::with_capacity(left.num_columns() + right.num_columns());
+    let mut cols = Vec::with_capacity(left.num_columns() + right.num_columns());
+
+    for (ci, f) in left.schema().fields().iter().enumerate() {
+        let mut meta = f.metadata().clone();
+        meta.insert(JOIN_UNQUALIFIED_META_KEY.to_string(), f.name().clone());
+        fields.push(Arc::new(
+            Field::new(
+                format!("{left_alias}.{}", f.name()),
+                f.data_type().clone(),
+                true,
+            )
+            .with_metadata(meta),
+        ));
+        cols.push(
+            arrow_take_array(left.column(ci).as_ref(), &l_idx, None)
+                .map_err(|e| Error::Cache(format!("pair left take failed: {e}")))?,
+        );
+    }
+    for (ci, f) in right.schema().fields().iter().enumerate() {
+        let mut meta = f.metadata().clone();
+        meta.insert(JOIN_UNQUALIFIED_META_KEY.to_string(), f.name().clone());
+        fields.push(Arc::new(
+            Field::new(
+                format!("{right_alias}.{}", f.name()),
+                f.data_type().clone(),
+                true,
+            )
+            .with_metadata(meta),
+        ));
+        cols.push(
+            arrow_take_array(right.column(ci).as_ref(), &r_idx, None)
+                .map_err(|e| Error::Cache(format!("pair right take failed: {e}")))?,
+        );
+    }
+
+    let mut opts = RecordBatchOptions::new();
+    opts = opts.with_row_count(Some(n));
+    RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cols, &opts)
+        .map_err(|e| Error::Cache(format!("build_aliased_pair_batch failed: {e}")))
+}
+
+fn append_join_key_sig(buf: &mut String, col: &dyn Array, row: usize) {
+    match extract_literal_at(col, row) {
+        LiteralValue::Null => buf.push_str("\x00NULL"),
+        LiteralValue::Bool(b) => buf.push_str(if b { "B1" } else { "B0" }),
+        LiteralValue::Int64(i) => {
+            use std::fmt::Write;
+            let _ = write!(buf, "N{}", i as i128);
+        }
+        LiteralValue::UInt64(u) => {
+            use std::fmt::Write;
+            let _ = write!(buf, "N{}", u as i128);
+        }
+        LiteralValue::TimestampNs(ns) => {
+            use std::fmt::Write;
+            let _ = write!(buf, "T{ns}");
+        }
+        LiteralValue::Float64(v) => {
+            use std::fmt::Write;
+            if v.fract() == 0.0 && v.is_finite() && v >= (i64::MIN as f64) && v <= (i64::MAX as f64)
+            {
+                let _ = write!(buf, "N{}", v as i128);
+            } else {
+                let norm = if v == 0.0 { 0.0 } else { v };
+                let _ = write!(buf, "F{:016x}", norm.to_bits());
+            }
+        }
+        LiteralValue::Utf8(s) => {
+            buf.push('S');
+            buf.push_str(&s);
+        }
+    }
+}
+
+fn execute_portable_select<'a>(
+    select: &'a SelectExpr,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<RecordBatch>>> + Send + 'a>> {
+    Box::pin(async move {
+        use crate::table::BaseTable;
+
+        match &select.from {
+            None => {
+                // `SELECT xxh3_64('abc') AS h, uuid_v7() AS id` without `FROM` -> 1-row unit batch!
+                let dummy_schema = Arc::new(Schema::new(vec![Field::new(
+                    "__dual",
+                    DataType::Int8,
+                    false,
+                )]));
+                let dummy_batch = RecordBatch::try_new(
+                    Arc::clone(&dummy_schema),
+                    vec![Arc::new(Int8Array::from(vec![1i8]))],
+                )
+                .map_err(|e| Error::Cache(format!("dummy SELECT batch failed: {e}")))?;
+                let in_stream: RecordBatchStream =
+                    Box::pin(stream::once(async { Ok(dummy_batch) }));
+                let expr = Expression::Select(Box::new(select.clone()));
+                let out_stream = execute_expression_stream(&expr, in_stream, dummy_schema)?;
+                collect_non_empty_batches(out_stream).await
+            }
+            Some(from_expr) => match from_expr.as_ref() {
+                Expression::TableRef { name, .. } => {
+                    // Single-URI fast path with full predicate/projection pushdown through `BaseTable::query_batches`!
+                    let tbl = crate::table::Table::open(name.as_str()).await?;
+                    let expr = Expression::Select(Box::new(select.clone()));
+                    tbl.query_batches(&expr).await
+                }
+                _ => {
+                    // Multi-table `JOIN` tree or subquery `FROM (SELECT ...)`!
+                    let (rel_batches, rel_schema) = materialize_from_relation(from_expr).await?;
+                    let in_stream: RecordBatchStream =
+                        Box::pin(stream::iter(rel_batches.into_iter().map(Ok)));
+                    let mut flat_select = select.clone();
+                    if matches!(from_expr.as_ref(), Expression::Select(_)) {
+                        flat_select.from = None;
+                    }
+                    let expr = Expression::Select(Box::new(flat_select));
+                    let out_stream = execute_expression_stream(&expr, in_stream, rel_schema)?;
+                    collect_non_empty_batches(out_stream).await
+                }
+            },
+        }
+    })
+}
+
+type MaterializedRelationFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(Vec<RecordBatch>, Arc<Schema>)>> + Send + 'a>,
+>;
+
+fn materialize_from_relation<'a>(from_expr: &'a Expression) -> MaterializedRelationFuture<'a> {
+    Box::pin(async move {
+        use crate::table::{BaseTable, Table, TableReadOptions};
+
+        match from_expr {
+            Expression::TableRef { name, alias, .. } => {
+                let tbl = Table::open(name.as_str()).await?;
+                let raw_batches = tbl.read_batches(&TableReadOptions::default()).await?;
+                let raw_schema = if let Some(b) = raw_batches.first() {
+                    b.schema()
+                } else {
+                    tbl.schema().await.unwrap_or_else(|_| Arc::new(Schema::empty()))
+                };
+                let eff_alias = alias.clone().unwrap_or_else(|| derive_uri_stem_alias(name));
+                if raw_batches.is_empty() {
+                    let empty = RecordBatch::new_empty(Arc::clone(&raw_schema));
+                    let aliased = build_single_aliased_batch(&empty, Some(&eff_alias), None)?;
+                    let sch = aliased.schema();
+                    Ok((vec![aliased], sch))
+                } else {
+                    let mut out = Vec::with_capacity(raw_batches.len());
+                    for b in &raw_batches {
+                        out.push(build_single_aliased_batch(b, Some(&eff_alias), None)?);
+                    }
+                    let sch = out[0].schema();
+                    Ok((out, sch))
+                }
+            }
+            Expression::Select(sub_sel) => {
+                let batches = execute_portable_select(sub_sel).await?;
+                let sch = batches
+                    .first()
+                    .map(|b| b.schema())
+                    .unwrap_or_else(|| Arc::new(Schema::empty()));
+                Ok((batches, sch))
+            }
+            Expression::Join(j) => {
+                let (l_batches, l_schema) = materialize_from_relation(&j.left).await?;
+                let (r_batches, r_schema) = materialize_from_relation(&j.right).await?;
+                let joined = join_two_relations(&l_batches, &l_schema, &r_batches, &r_schema, j)?;
+                let sch = joined.schema();
+                Ok((vec![joined], sch))
+            }
+            other => Err(Error::Config(format!(
+                "unsupported FROM relation '{}'",
+                other.expr_kind()
+            ))),
+        }
+    })
+}
+
+fn derive_uri_stem_alias(uri_str: &str) -> String {
+    let no_frag = uri_str.split(['#', '?']).next().unwrap_or(uri_str);
+    let base = no_frag
+        .trim_end_matches('/')
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(no_frag);
+    let stem = base.split('.').next().unwrap_or(base).trim();
+    if stem.is_empty() {
+        "tbl".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn join_two_relations(
+    left_batches: &[RecordBatch],
+    left_schema: &Arc<Schema>,
+    right_batches: &[RecordBatch],
+    right_schema: &Arc<Schema>,
+    join: &JoinExpr,
+) -> Result<RecordBatch> {
+    let l_non_empty: Vec<RecordBatch> = left_batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .cloned()
+        .collect();
+    let r_non_empty: Vec<RecordBatch> = right_batches
+        .iter()
+        .filter(|b| b.num_rows() > 0)
+        .cloned()
+        .collect();
+
+    let left_batch = if l_non_empty.is_empty() {
+        RecordBatch::new_empty(Arc::clone(left_schema))
+    } else if l_non_empty.len() == 1 {
+        l_non_empty.into_iter().next().unwrap()
+    } else {
+        concat_batches(left_schema, &l_non_empty)
+            .map_err(|e| Error::Cache(format!("join left concat failed: {e}")))?
+    };
+
+    let right_batch = if r_non_empty.is_empty() {
+        RecordBatch::new_empty(Arc::clone(right_schema))
+    } else if r_non_empty.len() == 1 {
+        r_non_empty.into_iter().next().unwrap()
+    } else {
+        concat_batches(right_schema, &r_non_empty)
+            .map_err(|e| Error::Cache(format!("join right concat failed: {e}")))?
+    };
+
+    let nl = left_batch.num_rows();
+    let nr = right_batch.num_rows();
+
+    // Extract equi-join column index pairs `(left_col_idx, right_col_idx)` from `ON` or `USING`
+    let (equi_pairs, pure_equi) = extract_relation_equi_indices(
+        left_batch.schema().as_ref(),
+        right_batch.schema().as_ref(),
+        join.on.as_deref(),
+        &join.using_columns,
+    );
+
+    let mut out_left_idx: Vec<Option<u32>> = Vec::new();
+    let mut out_right_idx: Vec<Option<u32>> = Vec::new();
+
+    if join.kind != JoinKind::Cross && !equi_pairs.is_empty() {
+        // Fast O(N + M) Hash Join
+        let mut right_map: HashMap<String, Vec<usize>> = HashMap::with_capacity(nr);
+        let mut sig = String::with_capacity(48);
+        for ri in 0..nr {
+            if equi_pairs
+                .iter()
+                .any(|&(_, rc)| right_batch.column(rc).is_null(ri))
+            {
+                continue;
+            }
+            sig.clear();
+            for &(_, rc) in &equi_pairs {
+                append_join_key_sig(&mut sig, right_batch.column(rc).as_ref(), ri);
+                sig.push('\x1F');
+            }
+            right_map.entry(sig.clone()).or_default().push(ri);
+        }
+
+        let mut right_matched = vec![false; nr];
+        for li in 0..nl {
+            let has_null_key = equi_pairs
+                .iter()
+                .any(|&(lc, _)| left_batch.column(lc).is_null(li));
+            let mut matched_any = false;
+            if !has_null_key {
+                sig.clear();
+                for &(lc, _) in &equi_pairs {
+                    append_join_key_sig(&mut sig, left_batch.column(lc).as_ref(), li);
+                    sig.push('\x1F');
+                }
+                if let Some(candidates) = right_map.get(&sig) {
+                    if pure_equi || join.on.is_none() {
+                        for &ri in candidates {
+                            out_left_idx.push(Some(li as u32));
+                            out_right_idx.push(Some(ri as u32));
+                            right_matched[ri] = true;
+                            matched_any = true;
+                        }
+                    } else if let Some(on_pred) = join.on.as_deref() {
+                        let cand_l = vec![Some(li as u32); candidates.len()];
+                        let cand_r: Vec<Option<u32>> =
+                            candidates.iter().map(|&r| Some(r as u32)).collect();
+                        let cand_batch =
+                            gather_joined_batch(&left_batch, &right_batch, &cand_l, &cand_r)?;
+                        let mask = evaluate_boolean_mask(on_pred, &cand_batch)?;
+                        for (ci, &ri) in candidates.iter().enumerate() {
+                            if !mask.is_null(ci) && mask.value(ci) {
+                                out_left_idx.push(Some(li as u32));
+                                out_right_idx.push(Some(ri as u32));
+                                right_matched[ri] = true;
+                                matched_any = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !matched_any && matches!(join.kind, JoinKind::Left | JoinKind::Full) {
+                out_left_idx.push(Some(li as u32));
+                out_right_idx.push(None);
+            }
+        }
+        if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+            for (ri, &was_matched) in right_matched.iter().enumerate() {
+                if !was_matched {
+                    out_left_idx.push(None);
+                    out_right_idx.push(Some(ri as u32));
+                }
+            }
+        }
+    } else {
+        // Cross / general non-equi nested-loop join
+        let mut cand_l = Vec::with_capacity(nl * nr);
+        let mut cand_r = Vec::with_capacity(nl * nr);
+        for li in 0..nl {
+            for ri in 0..nr {
+                cand_l.push(Some(li as u32));
+                cand_r.push(Some(ri as u32));
+            }
+        }
+        let mut left_matched = vec![false; nl];
+        let mut right_matched = vec![false; nr];
+
+        if !cand_l.is_empty() {
+            if let Some(on_pred) = join.on.as_deref() {
+                let cand_batch = gather_joined_batch(&left_batch, &right_batch, &cand_l, &cand_r)?;
+                let mask = evaluate_boolean_mask(on_pred, &cand_batch)?;
+                for idx in 0..cand_l.len() {
+                    if !mask.is_null(idx) && mask.value(idx) {
+                        let li = cand_l[idx].unwrap() as usize;
+                        let ri = cand_r[idx].unwrap() as usize;
+                        left_matched[li] = true;
+                        right_matched[ri] = true;
+                        out_left_idx.push(Some(li as u32));
+                        out_right_idx.push(Some(ri as u32));
+                    }
+                }
+            } else {
+                left_matched.fill(true);
+                right_matched.fill(true);
+                out_left_idx.extend_from_slice(&cand_l);
+                out_right_idx.extend_from_slice(&cand_r);
+            }
+        }
+        if matches!(join.kind, JoinKind::Left | JoinKind::Full) {
+            for (li, &m) in left_matched.iter().enumerate() {
+                if !m {
+                    out_left_idx.push(Some(li as u32));
+                    out_right_idx.push(None);
+                }
+            }
+        }
+        if matches!(join.kind, JoinKind::Right | JoinKind::Full) {
+            for (ri, &m) in right_matched.iter().enumerate() {
+                if !m {
+                    out_left_idx.push(None);
+                    out_right_idx.push(Some(ri as u32));
+                }
+            }
+        }
+    }
+
+    gather_joined_batch(&left_batch, &right_batch, &out_left_idx, &out_right_idx)
+}
+
+fn gather_joined_batch(
+    left_batch: &RecordBatch,
+    right_batch: &RecordBatch,
+    left_indices: &[Option<u32>],
+    right_indices: &[Option<u32>],
+) -> Result<RecordBatch> {
+    let n = left_indices.len();
+    let l_arr = UInt32Array::from(left_indices.to_vec());
+    let r_arr = UInt32Array::from(right_indices.to_vec());
+
+    let mut fields = Vec::with_capacity(left_batch.num_columns() + right_batch.num_columns());
+    let mut cols = Vec::with_capacity(left_batch.num_columns() + right_batch.num_columns());
+
+    for (ci, f) in left_batch.schema().fields().iter().enumerate() {
+        fields.push(Arc::new(
+            Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone()),
+        ));
+        cols.push(
+            arrow_take_array(left_batch.column(ci).as_ref(), &l_arr, None)
+                .map_err(|e| Error::Cache(format!("join gather left take failed: {e}")))?,
+        );
+    }
+    for (ci, f) in right_batch.schema().fields().iter().enumerate() {
+        fields.push(Arc::new(
+            Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone()),
+        ));
+        cols.push(
+            arrow_take_array(right_batch.column(ci).as_ref(), &r_arr, None)
+                .map_err(|e| Error::Cache(format!("join gather right take failed: {e}")))?,
+        );
+    }
+
+    let mut opts = RecordBatchOptions::new();
+    opts = opts.with_row_count(Some(n));
+    RecordBatch::try_new_with_options(Arc::new(Schema::new(fields)), cols, &opts)
+        .map_err(|e| Error::Cache(format!("gather_joined_batch build failed: {e}")))
+}
+
+fn find_join_schema_col(schema: &Schema, col_ref: &str) -> Option<usize> {
+    if let Some(idx) = crate::table::resolve_column_index(schema, col_ref) {
+        return Some(idx);
+    }
+    if !col_ref.contains('.') {
+        let matches: Vec<usize> = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                f.metadata()
+                    .get(JOIN_UNQUALIFIED_META_KEY)
+                    .is_some_and(|u| u.eq_ignore_ascii_case(col_ref))
+                    .then_some(i)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    None
+}
+
+fn extract_relation_equi_indices(
+    left_schema: &Schema,
+    right_schema: &Schema,
+    on_opt: Option<&Expression>,
+    using_columns: &[String],
+) -> (Vec<(usize, usize)>, bool) {
+    if !using_columns.is_empty() {
+        let mut pairs = Vec::new();
+        for u in using_columns {
+            if let (Some(li), Some(ri)) = (
+                find_join_schema_col(left_schema, u),
+                find_join_schema_col(right_schema, u),
+            ) {
+                pairs.push((li, ri));
+            } else {
+                return (Vec::new(), false);
+            }
+        }
+        return (pairs, true);
+    }
+
+    let Some(on_expr) = on_opt else {
+        return (Vec::new(), false);
+    };
+
+    fn flatten_and<'a>(e: &'a Expression, out: &mut Vec<&'a Expression>) {
+        if let Expression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = e
+        {
+            flatten_and(left, out);
+            flatten_and(right, out);
+        } else {
+            out.push(e);
+        }
+    }
+
+    let mut conjuncts = Vec::new();
+    flatten_and(on_expr, &mut conjuncts);
+    let mut pairs = Vec::new();
+    let mut pure = !conjuncts.is_empty();
+
+    for conj in conjuncts {
+        if let Expression::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = conj
+        {
+            if let (Expression::Column { name: ln }, Expression::Column { name: rn }) =
+                (left.as_ref(), right.as_ref())
+            {
+                if let (Some(li), Some(ri)) = (
+                    find_join_schema_col(left_schema, ln),
+                    find_join_schema_col(right_schema, rn),
+                ) {
+                    pairs.push((li, ri));
+                    continue;
+                }
+                if let (Some(ri), Some(li)) = (
+                    find_join_schema_col(right_schema, ln),
+                    find_join_schema_col(left_schema, rn),
+                ) {
+                    pairs.push((li, ri));
+                    continue;
+                }
+            }
+        }
+        pure = false;
+    }
+
+    (pairs, pure)
 }

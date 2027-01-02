@@ -12,11 +12,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::aws::error::AwsApiError;
 use crate::aws::{Arl, AwsContext, AwsService};
 use crate::error::{Error, Result};
 use crate::http::{
-    AdaptiveRetryPolicy, BaseHttpSession, HttpMethod, HttpRequest, HttpResponse, HttpSession,
-    HttpSessionConfig, RetryJitter,
+    AdaptiveRetryPolicy, BaseHttpSession, Headers, HttpMethod, HttpRequest, HttpResponse,
+    HttpSession, HttpSessionConfig, RetryJitter,
 };
 use crate::iceberg::monotonic_now_ns;
 use crate::media::MediaType;
@@ -183,10 +184,12 @@ pub async fn execute_aws_arl_request(
     extra_headers: &[(&str, &str)],
 ) -> Result<HttpResponse> {
     let cfg = ctx.config();
-    let bucket_opt = arl.s3_bucket_and_prefix().map(|(b, _)| b);
+    let (clean_arl, _) = arl.extract_aws_overrides();
+    let bucket_opt = clean_arl.s3_bucket_and_prefix().map(|(b, _)| b);
     let has_custom_s3_ep = cfg.endpoint_for(&AwsService::S3).is_some();
 
-    let profile_region = if cfg.region == "us-east-1"
+    let profile_region = if (cfg.region == crate::aws::DEFAULT_AWS_REGION
+        || cfg.region == "us-east-1")
         && std::env::var("AWS_REGION").is_err()
         && std::env::var("AWS_DEFAULT_REGION").is_err()
     {
@@ -202,13 +205,13 @@ pub async fn execute_aws_arl_request(
         .as_deref()
         .filter(|_| !has_custom_s3_ep)
         .and_then(cached_s3_bucket_region)
-        .or_else(|| arl.region().map(ToString::to_string))
+        .or_else(|| clean_arl.region().map(ToString::to_string))
         .or(profile_region)
         .unwrap_or_else(|| cfg.region.clone());
 
     let resp = send_signed_once(
         ctx,
-        arl,
+        &clean_arl,
         &initial_region,
         method.clone(),
         payload.clone(),
@@ -232,7 +235,7 @@ pub async fn execute_aws_arl_request(
                     record_s3_bucket_region(bucket, &discovered_region);
                     return send_signed_once(
                         ctx,
-                        arl,
+                        &clean_arl,
                         &discovered_region,
                         method,
                         payload,
@@ -263,7 +266,8 @@ async fn send_signed_once(
     // without custom endpoint, rewrite its host to the target `region` when re-signing!
     if cfg.endpoint_for(&AwsService::S3).is_none() && http_arl.service() == "s3" {
         if let Some((bucket, key)) = arl.s3_bucket_and_prefix() {
-            let mut rebuilt = Arl::s3_http(&bucket, &key, region, None)?;
+            let mut rebuilt =
+                Arl::s3_http_with_style(&bucket, &key, region, None, cfg.s3_force_path_style)?;
             rebuilt.set_query(arl.query().to_vec())?;
             if key.ends_with('/') && !rebuilt.path().ends_with('/') {
                 let with_slash = format!("{}/", rebuilt.path());
@@ -465,126 +469,182 @@ pub async fn s3_get_range(
     Ok(resp.body)
 }
 
-/// Optimized S3 object download: uses a single `GET` for small/medium objects and automatically
-/// scales to concurrent multi-connection `Range` downloads (`If-Match` protected) when object
-/// size `>= transfer_cfg.parallel_read_threshold_bytes`.
+/// Optimistic **0-HEAD** S3 object download:
+/// - Eliminates the preflight `s3_head_object` round-trip entirely!
+/// - Issues a single initial `GET` with `Range: bytes=0-{first_end}` (`first_end = max(parallel_read_threshold_bytes, parallel_read_chunk_bytes) - 1`).
+///   - `404` -> returns `Error::Io(io::ErrorKind::NotFound)` in 1 round-trip, 0 HEAD!
+///   - `416` with `Content-Range: bytes */0` -> 0-byte empty object in 1 round-trip, 0 HEAD!
+///   - `200 OK` -> full object returned in 1 round-trip, 0 HEAD!
+///   - `206 Partial Content` -> parses `Content-Range: bytes 0-end/total`. If `total <= resp.body.len()`,
+///     the complete object was already fetched in **1 single GET round-trip**! Only when `total > resp.body.len()`
+///     does it spawn concurrent `If-Match`-protected `s3_get_range` workers for `[resp.body.len() .. total]`!
 pub async fn s3_read_bytes_optimized(
     ctx: &Arc<AwsContext>,
     arl: &Arl,
     transfer_cfg: &S3TransferConfig,
 ) -> Result<Vec<u8>> {
-    let Some((bucket, key)) = arl.s3_bucket_and_prefix() else {
-        let resp = execute_aws_arl_request(ctx, arl, HttpMethod::Get, Bytes::new(), &[]).await?;
-        if resp.status.as_u16() == 404 {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("AWS resource not found: {arl}"),
-            )));
+    let (clean_arl, _) = arl.extract_aws_overrides();
+    let Some((bucket, key)) = clean_arl.s3_bucket_and_prefix() else {
+        let resp =
+            execute_aws_arl_request(ctx, &clean_arl, HttpMethod::Get, Bytes::new(), &[]).await?;
+        if !resp.is_success() {
+            return Err(AwsApiError::from_http_response(clean_arl.service(), &resp).to_error());
         }
-        return Ok(resp.ensure_success()?.body.to_vec());
+        return Ok(resp.body.to_vec());
     };
 
-    // Probe size only when parallel threshold could apply; if HEAD succeeds and size >= threshold, fetch ranges concurrently!
-    if transfer_cfg.max_concurrent_parts > 1 {
-        if let Ok(Some(meta)) = s3_head_object(ctx, &bucket, &key).await {
-            if meta.content_length >= transfer_cfg.parallel_read_threshold_bytes
-                && transfer_cfg.parallel_read_chunk_bytes > 0
-            {
-                let total = meta.content_length;
-                let chunk_sz = transfer_cfg.parallel_read_chunk_bytes.max(64 * 1024);
-                let sem = Arc::new(Semaphore::new(transfer_cfg.max_concurrent_parts.max(1)));
-                let mut tasks = JoinSet::new();
-                let mut idx = 0usize;
-                let mut offset = 0u64;
+    if transfer_cfg.max_concurrent_parts > 1
+        && transfer_cfg.parallel_read_threshold_bytes > 0
+        && transfer_cfg.parallel_read_chunk_bytes > 0
+    {
+        let first_span = transfer_cfg
+            .parallel_read_threshold_bytes
+            .max(transfer_cfg.parallel_read_chunk_bytes);
+        let first_end = first_span - 1;
+        let range_val = format!("bytes=0-{first_end}");
 
-                while offset < total {
-                    let len = (total - offset).min(chunk_sz);
-                    let permit = sem
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(|_| Error::Network("S3 range semaphore closed".to_string()))?;
-                    let ctx_c = Arc::clone(ctx);
-                    let b_c = bucket.clone();
-                    let k_c = key.clone();
-                    let etag_c = meta.etag.clone();
-                    let part_idx = idx;
-                    let cur_off = offset;
-                    tasks.spawn(async move {
-                        let _p = permit;
-                        let bytes = s3_get_range(
-                            &ctx_c,
-                            &b_c,
-                            &k_c,
-                            cur_off,
-                            len,
-                            etag_c.as_deref(),
-                        )
-                        .await?;
-                        Ok::<(usize, Bytes), Error>((part_idx, bytes))
-                    });
-                    offset += len;
-                    idx += 1;
-                }
+        let resp = execute_aws_arl_request(
+            ctx,
+            &clean_arl,
+            HttpMethod::Get,
+            Bytes::new(),
+            &[("range", range_val.as_str())],
+        )
+        .await?;
 
-                let mut segments: Vec<(usize, Bytes)> = Vec::with_capacity(idx);
-                while let Some(joined) = tasks.join_next().await {
-                    let item = joined
-                        .map_err(|e| Error::Network(format!("S3 parallel range task failed: {e}")))??;
-                    segments.push(item);
-                }
-                segments.sort_by_key(|(i, _)| *i);
-
-                let mut assembled = Vec::with_capacity(total as usize);
-                for (_, seg) in segments {
-                    assembled.extend_from_slice(&seg);
-                }
-                return Ok(assembled);
-            }
+        let status = resp.status.as_u16();
+        if status == 404 {
+            return Err(AwsApiError::from_http_response("s3", &resp).to_error());
         }
+        if status == 416 {
+            if resp.headers.content_range().and_then(|cr| cr.total) == Some(0) {
+                return Ok(Vec::new());
+            }
+            return Err(AwsApiError::from_http_response("s3", &resp).to_error());
+        }
+        if status == 200 {
+            return Ok(resp.body.to_vec());
+        }
+        if status == 206 {
+            let etag = resp.headers.etag().map(ToString::to_string);
+            let total_opt = resp.headers.content_range().and_then(|cr| cr.total);
+            let first_bytes = resp.body;
+            let got_len = first_bytes.len() as u64;
+            let total = total_opt.unwrap_or(got_len);
+
+            if total <= got_len {
+                return Ok(first_bytes.to_vec());
+            }
+
+            let chunk_sz = transfer_cfg.parallel_read_chunk_bytes.max(64 * 1024);
+            let sem = Arc::new(Semaphore::new(transfer_cfg.max_concurrent_parts.max(1)));
+            let mut tasks = JoinSet::new();
+            let mut idx = 0usize;
+            let mut offset = got_len;
+
+            while offset < total {
+                let len = (total - offset).min(chunk_sz);
+                let permit = sem
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| Error::Network("S3 range semaphore closed".to_string()))?;
+                let ctx_c = Arc::clone(ctx);
+                let b_c = bucket.clone();
+                let k_c = key.clone();
+                let etag_c = etag.clone();
+                let part_idx = idx;
+                let cur_off = offset;
+                tasks.spawn(async move {
+                    let _p = permit;
+                    let bytes =
+                        s3_get_range(&ctx_c, &b_c, &k_c, cur_off, len, etag_c.as_deref()).await?;
+                    Ok::<(usize, Bytes), Error>((part_idx, bytes))
+                });
+                offset += len;
+                idx += 1;
+            }
+
+            let mut segments: Vec<(usize, Bytes)> = Vec::with_capacity(idx);
+            while let Some(joined) = tasks.join_next().await {
+                let item = joined
+                    .map_err(|e| Error::Network(format!("S3 parallel range task failed: {e}")))??;
+                segments.push(item);
+            }
+            segments.sort_by_key(|(i, _)| *i);
+
+            let mut assembled = Vec::with_capacity(total as usize);
+            assembled.extend_from_slice(&first_bytes);
+            for (_, seg) in segments {
+                assembled.extend_from_slice(&seg);
+            }
+            return Ok(assembled);
+        }
+
+        return Err(AwsApiError::from_http_response("s3", &resp).to_error());
     }
 
-    // Fast single-round-trip GET
-    let resp = execute_aws_arl_request(ctx, arl, HttpMethod::Get, Bytes::new(), &[]).await?;
-    if resp.status.as_u16() == 404 {
-        return Err(Error::Io(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("AWS resource not found: {arl}"),
-        )));
+    // Fast single-round-trip GET when parallel reads are disabled
+    let resp = execute_aws_arl_request(ctx, &clean_arl, HttpMethod::Get, Bytes::new(), &[]).await?;
+    if !resp.is_success() {
+        return Err(AwsApiError::from_http_response("s3", &resp).to_error());
     }
-    Ok(resp.ensure_success()?.body.to_vec())
+    Ok(resp.body.to_vec())
 }
 
 // =============================================================================
 // Optimized Single-PUT & Concurrent S3 Multipart Upload (`Create` / `UploadPart` / `Complete` / `Abort`)
 // =============================================================================
 
-/// Writes `data` to S3 with automatic `MediaType` `Content-Type` inference, transparent
-/// `x-amz-bucket-region` discovery, and automatic upgrade to concurrent **S3 Multipart Upload**
-/// when `data.len() >= transfer_cfg.multipart_threshold_bytes`!
+/// Writes `data` to S3 with automatic `MediaType` `Content-Type` inference, optimistic `NoSuchBucket`
+/// bucket auto-creation on `404`, transparent `x-amz-bucket-region` discovery, and automatic upgrade
+/// to concurrent **S3 Multipart Upload** when `data.len() >= transfer_cfg.multipart_threshold_bytes`!
 pub async fn s3_write_bytes_optimized(
     ctx: &Arc<AwsContext>,
     arl: &Arl,
     data: &[u8],
     transfer_cfg: &S3TransferConfig,
 ) -> Result<S3PutReport> {
-    let t0 = monotonic_now_ns();
-    let media = MediaType::from_uri(arl);
-    let content_type = media.to_content_type_header();
+    s3_write_bytes_with_headers(ctx, arl, data, transfer_cfg, None).await
+}
 
-    let Some((bucket, key)) = arl.s3_bucket_and_prefix() else {
+/// Writes `data` to S3 attaching optional `< 2 KB` `x-amz-meta-*` user metadata headers compacted via
+/// [`Headers::to_s3_amz_meta_headers`], with optimistic `404 NoSuchBucket` auto-creation & single retry!
+pub async fn s3_write_bytes_with_headers(
+    ctx: &Arc<AwsContext>,
+    arl: &Arl,
+    data: &[u8],
+    transfer_cfg: &S3TransferConfig,
+    meta: Option<&Headers>,
+) -> Result<S3PutReport> {
+    let t0 = monotonic_now_ns();
+    let (clean_arl, _) = arl.extract_aws_overrides();
+    let media = MediaType::from_uri(&clean_arl);
+    let content_type = media.to_content_type_header();
+    let amz_meta_pairs: Vec<(String, String)> =
+        meta.map(Headers::to_s3_amz_meta_headers).unwrap_or_default();
+
+    let mut extra_headers: Vec<(&str, &str)> = Vec::with_capacity(1 + amz_meta_pairs.len());
+    extra_headers.push(("content-type", content_type.as_str()));
+    for (k, v) in &amz_meta_pairs {
+        extra_headers.push((k.as_str(), v.as_str()));
+    }
+
+    let Some((bucket, key)) = clean_arl.s3_bucket_and_prefix() else {
         let resp = execute_aws_arl_request(
             ctx,
-            arl,
+            &clean_arl,
             HttpMethod::Put,
             Bytes::copy_from_slice(data),
-            &[("content-type", content_type.as_str())],
+            &extra_headers,
         )
-        .await?
-        .ensure_success()?;
+        .await?;
+        if !resp.is_success() {
+            return Err(AwsApiError::from_http_response(clean_arl.service(), &resp).to_error());
+        }
         return Ok(S3PutReport {
             bucket: String::new(),
-            key: arl.path().to_string(),
+            key: clean_arl.path().to_string(),
             region: ctx.config().region,
             bytes_written: data.len(),
             multipart_used: false,
@@ -597,21 +657,38 @@ pub async fn s3_write_bytes_optimized(
 
     if key.is_empty() {
         return Err(Error::Config(format!(
-            "cannot write object bytes to bucket root '{arl}' without an object key"
+            "cannot write object bytes to bucket root '{clean_arl}' without an object key"
         )));
     }
 
     // 1. Single-PUT fast path for objects below `multipart_threshold_bytes`
     if data.len() < transfer_cfg.multipart_threshold_bytes {
-        let resp = execute_aws_arl_request(
+        let payload = Bytes::copy_from_slice(data);
+        let mut resp = execute_aws_arl_request(
             ctx,
-            arl,
+            &clean_arl,
             HttpMethod::Put,
-            Bytes::copy_from_slice(data),
-            &[("content-type", content_type.as_str())],
+            payload.clone(),
+            &extra_headers,
         )
-        .await?
-        .ensure_success()?;
+        .await?;
+
+        // Optimistic error-driven I/O: on `404 NoSuchBucket`, auto-create bucket and retry PUT once!
+        if resp.status.as_u16() == 404 && is_no_such_bucket_response(&resp) {
+            let _ = s3_create_bucket_if_missing(ctx, &bucket, clean_arl.region()).await?;
+            resp = execute_aws_arl_request(
+                ctx,
+                &clean_arl,
+                HttpMethod::Put,
+                payload,
+                &extra_headers,
+            )
+            .await?;
+        }
+
+        if !resp.is_success() {
+            return Err(AwsApiError::from_http_response("s3", &resp).to_error());
+        }
         let region = cached_s3_bucket_region(&bucket).unwrap_or_else(|| ctx.config().region);
         return Ok(S3PutReport {
             bucket,
@@ -628,7 +705,9 @@ pub async fn s3_write_bytes_optimized(
 
     // 2. High-throughput Concurrent S3 Multipart Upload
     let part_size = transfer_cfg.effective_part_size(data.len());
-    let upload_id = s3_initiate_multipart_upload(ctx, &bucket, &key, &content_type).await?;
+    let upload_id =
+        s3_initiate_multipart_upload(ctx, &bucket, &key, &extra_headers, clean_arl.region())
+            .await?;
 
     let shared_bytes = Bytes::copy_from_slice(data);
     let concurrency = transfer_cfg.max_concurrent_parts.max(1);
@@ -717,10 +796,13 @@ pub async fn s3_write_stream_optimized(
     transfer_cfg: &S3TransferConfig,
 ) -> Result<S3PutReport> {
     let t0 = monotonic_now_ns();
-    let media = MediaType::from_uri(arl);
+    let (clean_arl, _) = arl.extract_aws_overrides();
+    let media = MediaType::from_uri(&clean_arl);
     let content_type = media.to_content_type_header();
-    let Some((bucket, key)) = arl.s3_bucket_and_prefix() else {
-        return Err(Error::Config(format!("expected S3 bucket/key ARL, got '{arl}'")));
+    let Some((bucket, key)) = clean_arl.s3_bucket_and_prefix() else {
+        return Err(Error::Config(format!(
+            "expected S3 bucket/key ARL, got '{clean_arl}'"
+        )));
     };
 
     let part_size = transfer_cfg.effective_part_size(transfer_cfg.multipart_part_bytes);
@@ -744,8 +826,16 @@ pub async fn s3_write_stream_optimized(
             || (upload_id_opt.is_none() && buffer.len() >= threshold)
         {
             if upload_id_opt.is_none() {
+                let hdrs = [("content-type", content_type.as_str())];
                 upload_id_opt = Some(
-                    s3_initiate_multipart_upload(ctx, &bucket, &key, &content_type).await?,
+                    s3_initiate_multipart_upload(
+                        ctx,
+                        &bucket,
+                        &key,
+                        &hdrs,
+                        clean_arl.region(),
+                    )
+                    .await?,
                 );
             }
             let uid = upload_id_opt.as_ref().unwrap().clone();
@@ -772,7 +862,7 @@ pub async fn s3_write_stream_optimized(
 
     // Stream ended before reaching multipart threshold -> single-PUT fast path!
     let Some(upload_id) = upload_id_opt else {
-        return s3_write_bytes_optimized(ctx, arl, &buffer, transfer_cfg).await;
+        return s3_write_bytes_optimized(ctx, &clean_arl, &buffer, transfer_cfg).await;
     };
 
     // Upload trailing final part (allowed to be < 5 MiB by AWS S3!)
@@ -832,28 +922,32 @@ pub async fn s3_write_stream_optimized(
     }
 }
 
+fn is_no_such_bucket_response(resp: &HttpResponse) -> bool {
+    if resp.status.as_u16() != 404 {
+        return false;
+    }
+    let body_str = String::from_utf8_lossy(&resp.body);
+    body_str.trim().is_empty() || body_str.contains("NoSuchBucket")
+}
+
 async fn s3_initiate_multipart_upload(
     ctx: &AwsContext,
     bucket: &str,
     key: &str,
-    content_type: &str,
+    extra_headers: &[(&str, &str)],
+    region_override: Option<&str>,
 ) -> Result<String> {
     // Canonical query `uploads=` (RFC 3986 / AWS SigV4 canonical subresource query string!)
     let arl = Arl::s3(bucket, key).with_query("uploads", "");
-    let resp = execute_aws_arl_request(
-        ctx,
-        &arl,
-        HttpMethod::Post,
-        Bytes::new(),
-        &[("content-type", content_type)],
-    )
-    .await?;
+    let mut resp =
+        execute_aws_arl_request(ctx, &arl, HttpMethod::Post, Bytes::new(), extra_headers).await?;
+    if resp.status.as_u16() == 404 && is_no_such_bucket_response(&resp) {
+        let _ = s3_create_bucket_if_missing(ctx, bucket, region_override).await?;
+        resp =
+            execute_aws_arl_request(ctx, &arl, HttpMethod::Post, Bytes::new(), extra_headers).await?;
+    }
     if !resp.is_success() {
-        return Err(Error::Network(format!(
-            "S3 CreateMultipartUpload HTTP {} for s3://{bucket}/{key}: {}",
-            resp.status,
-            String::from_utf8_lossy(&resp.body).trim()
-        )));
+        return Err(AwsApiError::from_http_response("s3", &resp).to_error());
     }
     let xml = resp.text()?;
     extract_xml_tag(&xml, "UploadId").ok_or_else(|| {
@@ -1001,7 +1095,7 @@ pub async fn s3_delete_objects_batch(
 /// Verifies active AWS credentials against real AWS STS (`GetCallerIdentity`).
 pub async fn sts_get_caller_identity(ctx: &AwsContext) -> Result<StsCallerIdentity> {
     let cfg = ctx.config();
-    let region = if cfg.region == "us-east-1"
+    let region = if (cfg.region == crate::aws::DEFAULT_AWS_REGION || cfg.region == "us-east-1")
         && std::env::var("AWS_REGION").is_err()
         && std::env::var("AWS_DEFAULT_REGION").is_err()
     {
@@ -1031,8 +1125,10 @@ pub async fn sts_get_caller_identity(ctx: &AwsContext) -> Result<StsCallerIdenti
         form_body,
         &[("content-type", "application/x-www-form-urlencoded")],
     )
-    .await?
-    .ensure_success()?;
+    .await?;
+    if !resp.is_success() {
+        return Err(AwsApiError::from_http_response("sts", &resp).to_error());
+    }
 
     let xml = resp.text()?;
     let account_id = extract_xml_tag(&xml, "Account").unwrap_or_default();

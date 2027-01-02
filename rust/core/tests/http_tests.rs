@@ -3,10 +3,13 @@
 //! credential stripping, `ByteStream` / `SseEvent` / NDJSON streaming, `MediaType`, `CompressionCodec`,
 //! and `URI` interop).
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -14,13 +17,17 @@ use tokio::net::TcpListener;
 
 use yggdryl::compression::{BaseCompressor, CompressionCodec, CompressionLevel, CompressionOptions};
 use yggdryl::http::{
-    AdaptiveRetryPolicy, BaseHttpSession, CircuitState, ContentRange, HttpHeaders,
-    HttpRequest, HttpSession, HttpSessionConfig, HttpStatus, MockHttpSession, MockWireResponse,
-    RetryJitter, parse_http_date_ns,
+    ARROW_IPC_FILE_CONTENT_TYPE, ARROW_IPC_STREAM_CONTENT_TYPE, AdaptiveRetryPolicy,
+    BaseHttpSession, CircuitState, ContentRange, Headers, HttpHeaders, HttpProxyConfig,
+    HttpRequest, HttpSession, HttpSessionConfig, HttpStatus, MAX_METADATA_BYTES,
+    MAX_S3_USER_META_BYTES, MockHttpSession, MockWireResponse, RetryJitter,
+    decode_arrow_stream_bytes, encode_batches_to_arrow_stream_bytes, header_keys,
+    parse_http_date_ns, parse_proxy_url_credentials,
 };
 use yggdryl::iceberg::monotonic_now_ns;
 use yggdryl::media::{MediaType, MimeType};
-use yggdryl::uri::{HttpUri, URI, collect_stream};
+use yggdryl::memory::encode_batches_arrow_file;
+use yggdryl::uri::{BaseURI, HttpUri, URI, collect_stream};
 
 /// Minimal async HTTP/1.1 test helper parsing one request from a persistent or one-shot TCP socket.
 async fn read_raw_http_request(
@@ -551,3 +558,530 @@ async fn test_mock_http_session_circuit_breaker_and_recovery() {
         CircuitState::Closed
     );
 }
+
+#[test]
+fn test_generalized_headers_65kb_compaction_yggdryl_meta_arrow_and_s3_bounds() {
+    let mut hdrs = Headers::new();
+
+    // Core structural keys (must NEVER be dropped when bulky custom metadata overflows 65 KB)
+    hdrs.insert(header_keys::CONTENT_TYPE, ARROW_IPC_STREAM_CONTENT_TYPE);
+    hdrs.insert(header_keys::CONTENT_LENGTH, "1048576");
+    hdrs.insert(header_keys::ETAG, "\"etag-v3-abc\"");
+    hdrs.insert(header_keys::META_URI, "s3://lake/warehouse/fact_sales.parquet");
+    hdrs.insert(header_keys::META_FORMAT, "parquet");
+    hdrs.insert(header_keys::META_XXH3_64, "9876543210123456789");
+    hdrs.insert(header_keys::META_UUID_V7, "01941234-5678-7abc-8def-0123456789ab");
+    hdrs.insert(header_keys::META_UPDATED_AT_NS, "1767312000000000000");
+    hdrs.insert(header_keys::META_ROWS, "250000");
+    hdrs.set_yggdryl_meta("model_id", "qwen2.5-coder-7b");
+    hdrs.set_yggdryl_meta("yggdryl.agent_id", "agent-architect-01");
+    hdrs.insert("ARROW:extension:name", "arrow.variant");
+    hdrs.insert("ARROW:extension:metadata", "{\"version\":1}");
+
+    // Verify Yggdryl metadata normalization across canonical, x-yggdryl-*, and x-amz-meta-yggdryl-* forms
+    assert_eq!(hdrs.get_yggdryl_meta("model_id"), Some("qwen2.5-coder-7b"));
+    assert_eq!(
+        hdrs.get_yggdryl_meta("yggdryl.model_id"),
+        Some("qwen2.5-coder-7b")
+    );
+    assert_eq!(
+        hdrs.get_yggdryl_meta("x-yggdryl-agent_id"),
+        Some("agent-architect-01")
+    );
+    assert_eq!(hdrs.get_yggdryl_meta("stats.row_count"), Some("250000"));
+
+    let wire_hdrs = Headers::from_pairs(hdrs.to_http_wire_headers());
+    assert_eq!(
+        wire_hdrs.get_yggdryl_meta("model_id"),
+        Some("qwen2.5-coder-7b")
+    );
+
+    // Inject an oversized 35 KB SQL expression plus 80 bulky 1.2 KB custom attributes (> 130 KB total)
+    let huge_sql = format!("SELECT {} FROM fact_sales", "col_metric_x, ".repeat(2600));
+    hdrs.insert(header_keys::META_EXPR_SQL, &huge_sql);
+    for idx in 0..80 {
+        hdrs.insert(
+            format!("custom.col_{idx:03}.wide_sample"),
+            "W".repeat(1200),
+        );
+    }
+    assert!(
+        hdrs.serialized_byte_size() > 120_000,
+        "pre-compaction size must exceed 65 KB"
+    );
+
+    hdrs.compact_to_max_bytes(MAX_METADATA_BYTES);
+    assert!(
+        hdrs.serialized_byte_size() <= MAX_METADATA_BYTES,
+        "compacted size {} must be <= {}",
+        hdrs.serialized_byte_size(),
+        MAX_METADATA_BYTES
+    );
+
+    // Core structural keys + ARROW:extension:* must remain 100% intact!
+    assert_eq!(hdrs.content_type(), Some(ARROW_IPC_STREAM_CONTENT_TYPE));
+    assert_eq!(hdrs.etag(), Some("\"etag-v3-abc\""));
+    assert_eq!(
+        hdrs.get(header_keys::META_URI),
+        Some("s3://lake/warehouse/fact_sales.parquet")
+    );
+    assert_eq!(hdrs.get(header_keys::META_FORMAT), Some("parquet"));
+    assert_eq!(
+        hdrs.get(header_keys::META_XXH3_64),
+        Some("9876543210123456789")
+    );
+    assert_eq!(
+        hdrs.get(header_keys::META_UUID_V7),
+        Some("01941234-5678-7abc-8def-0123456789ab")
+    );
+    assert_eq!(
+        hdrs.get(header_keys::META_UPDATED_AT_NS),
+        Some("1767312000000000000")
+    );
+    assert_eq!(hdrs.get(header_keys::META_ROWS), Some("250000"));
+    assert_eq!(hdrs.get_yggdryl_meta("model_id"), Some("qwen2.5-coder-7b"));
+    assert_eq!(
+        hdrs.get_yggdryl_meta("agent_id"),
+        Some("agent-architect-01")
+    );
+    assert_eq!(hdrs.get("ARROW:extension:name"), Some("arrow.variant"));
+    assert_eq!(
+        hdrs.get("ARROW:extension:metadata"),
+        Some("{\"version\":1}")
+    );
+
+    // If `yggdryl.expr.sql` was retained after truncation, verify clean `...[truncated]` suffix
+    if let Some(sql_after) = hdrs.get(header_keys::META_EXPR_SQL) {
+        assert!(sql_after.ends_with("...[truncated]"));
+    }
+
+    // Arrow metadata roundtrip & deterministic HashMap compaction
+    let arrow_map = hdrs.to_arrow_metadata_bounded(MAX_METADATA_BYTES);
+    let arrow_bytes: usize = arrow_map.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(arrow_bytes <= MAX_METADATA_BYTES);
+    let roundtripped = Headers::from_arrow_metadata(&arrow_map);
+    assert_eq!(
+        roundtripped.get("ARROW:extension:name"),
+        Some("arrow.variant")
+    );
+    assert_eq!(
+        roundtripped.get_yggdryl_meta("model_id"),
+        Some("qwen2.5-coder-7b")
+    );
+
+    // Verify `compact_arrow_metadata_map` determinism on an oversized raw HashMap
+    let mut raw_map = HashMap::new();
+    raw_map.insert(header_keys::META_URI.to_string(), "mem://test/table".to_string());
+    raw_map.insert("ARROW:extension:name".to_string(), "arrow.variant".to_string());
+    raw_map.insert(
+        "yggdryl.expr.json".to_string(),
+        format!("{{\"sql\":\"{}\"}}", "X".repeat(80_000)),
+    );
+    let compacted_a = Headers::compact_arrow_metadata_map(&raw_map, MAX_METADATA_BYTES);
+    let compacted_b = Headers::compact_arrow_metadata_map(&raw_map, MAX_METADATA_BYTES);
+    assert_eq!(compacted_a, compacted_b);
+    assert!(
+        compacted_a
+            .get("yggdryl.expr.json")
+            .unwrap()
+            .ends_with("...[truncated]")
+    );
+
+    // Verify S3 `x-amz-meta-*` emission strictly bounded to `<= MAX_S3_USER_META_BYTES` (2,000 bytes)
+    let s3_hdrs = hdrs.to_s3_amz_meta_headers();
+    let s3_total: usize = s3_hdrs.iter().map(|(k, v)| k.len() + v.len()).sum();
+    assert!(
+        s3_total <= MAX_S3_USER_META_BYTES,
+        "S3 x-amz-meta-* size {s3_total} must be <= {MAX_S3_USER_META_BYTES}"
+    );
+    assert!(
+        s3_hdrs
+            .iter()
+            .all(|(k, v)| k.starts_with("x-amz-meta-") && k.is_ascii() && v.is_ascii())
+    );
+    let s3_roundtrip = Headers::from_pairs(s3_hdrs);
+    assert_eq!(
+        s3_roundtrip.get_yggdryl_meta("model_id"),
+        Some("qwen2.5-coder-7b")
+    );
+}
+
+#[tokio::test]
+async fn test_http_proxy_config_no_proxy_matching_credentials_and_live_forwarding() {
+    let proxy_cfg = HttpProxyConfig::from_raw_values(
+        Some("http://alice:p%40ss%21@proxy-http.corp:8080"),
+        Some("http://proxy-https.corp:8443"),
+        Some("http://proxy-all.corp:1080"),
+        Some("localhost, 127.0.0.1, ::1, .example.com, corp.internal, metrics.svc:9090, *.wild.org"),
+    );
+
+    // Credential parsing & Debug secret redaction
+    let (clean_url, creds) =
+        parse_proxy_url_credentials("http://alice:p%40ss%21@proxy-http.corp:8080");
+    assert_eq!(clean_url, "http://proxy-http.corp:8080");
+    assert_eq!(
+        creds,
+        Some(("alice".to_string(), "p@ss!".to_string()))
+    );
+    let dbg = format!("{proxy_cfg:?}");
+    assert!(!dbg.contains("p%40ss%21") && !dbg.contains("p@ss!"));
+    assert!(dbg.contains("<REDACTED>"));
+
+    // NO_PROXY bypass rules
+    assert!(proxy_cfg.should_bypass("localhost", Some(80)));
+    assert!(proxy_cfg.should_bypass("127.0.0.1", Some(3000)));
+    assert!(proxy_cfg.should_bypass("::1", Some(8080)));
+    assert!(proxy_cfg.should_bypass("[::1]", Some(8080)));
+    assert!(!proxy_cfg.should_bypass("127.0.0.2", Some(80)));
+
+    // Leading-dot `.example.com` and bare `corp.internal` domain suffix rules
+    assert!(proxy_cfg.should_bypass("api.example.com", Some(443)));
+    assert!(proxy_cfg.should_bypass("deep.api.example.com", Some(443)));
+    assert!(proxy_cfg.should_bypass("example.com", Some(443)));
+    assert!(!proxy_cfg.should_bypass("badexample.com", Some(443)));
+
+    assert!(proxy_cfg.should_bypass("corp.internal", Some(80)));
+    assert!(proxy_cfg.should_bypass("db.corp.internal", Some(80)));
+    assert!(!proxy_cfg.should_bypass("mycorp.internal", Some(80)));
+
+    // Strict wildcard `*.wild.org`
+    assert!(proxy_cfg.should_bypass("edge.wild.org", Some(443)));
+    assert!(!proxy_cfg.should_bypass("wild.org", Some(443)));
+
+    // Port-scoped `metrics.svc:9090`
+    assert!(proxy_cfg.should_bypass("metrics.svc", Some(9090)));
+    assert!(!proxy_cfg.should_bypass("metrics.svc", Some(8080)));
+
+    // Scheme proxy selection
+    assert_eq!(
+        proxy_cfg.proxy_for_scheme("http", "huggingface.co", None),
+        Some("http://alice:p%40ss%21@proxy-http.corp:8080")
+    );
+    assert_eq!(
+        proxy_cfg.proxy_for_scheme("https", "huggingface.co", None),
+        Some("http://proxy-https.corp:8443")
+    );
+    assert_eq!(
+        proxy_cfg.proxy_for_scheme("https", "models.example.com", None),
+        None
+    );
+
+    // Wildcard `*` bypasses everything
+    let star_cfg = proxy_cfg.clone().with_no_proxy(["*"]);
+    assert_eq!(
+        star_cfg.proxy_for_scheme("https", "huggingface.co", None),
+        None
+    );
+
+    // End-to-end NativeHttpSession routing through a local HTTP proxy with inline URL basic auth!
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_clone = Arc::clone(&proxy_hits);
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = proxy_listener.accept().await {
+            let ph = Arc::clone(&proxy_hits_clone);
+            tokio::spawn(async move {
+                if let Some((method, target, hdrs, _)) = read_raw_http_request(&mut sock).await {
+                    ph.fetch_add(1, Ordering::SeqCst);
+                    let proxy_auth = hdrs
+                        .iter()
+                        .find(|(k, _)| k == "proxy-authorization")
+                        .map(|(_, v)| v.clone())
+                        .unwrap_or_default();
+                    let body = serde_json::json!({
+                        "via_proxy": true,
+                        "method": method,
+                        "target": target,
+                        "has_basic_auth": proxy_auth.starts_with("Basic "),
+                    })
+                    .to_string();
+                    let frame = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(frame.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let live_proxy_cfg = HttpProxyConfig::new()
+        .with_http_proxy(format!("http://ygg_user:ygg_pass@{proxy_addr}"))
+        .with_no_proxy(["127.0.0.1"]);
+    let sess = HttpSession::new(HttpSessionConfig::default().with_proxy(live_proxy_cfg)).unwrap();
+
+    // Request to `http://proxied.yggdryl.invalid/v1/status` goes through our local proxy (no DNS lookup needed on client!)
+    let proxied_json: serde_json::Value = sess
+        .get_json("http://proxied.yggdryl.invalid/v1/status")
+        .await
+        .unwrap();
+    assert_eq!(proxied_json["via_proxy"], true);
+    assert_eq!(proxied_json["has_basic_auth"], true);
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_http_arrow_ipc_stream_roundtrip_and_arrow1_file_fallback() {
+    let mut field_meta = HashMap::new();
+    field_meta.insert("ARROW:extension:name".to_string(), "arrow.variant".to_string());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("label", DataType::Utf8, false).with_metadata(field_meta),
+    ]));
+
+    let batch1 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20])),
+            Arc::new(StringArray::from(vec!["alpha", "beta"])),
+        ],
+    )
+    .unwrap();
+    let batch2 = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![30])),
+            Arc::new(StringArray::from(vec!["gamma"])),
+        ],
+    )
+    .unwrap();
+
+    let mut meta = Headers::new();
+    meta.set_yggdryl_meta("model_id", "smollm2-135m-q4");
+    meta.insert(header_keys::META_URI, "mem://hub/arrow_stream");
+    meta.insert("ARROW:extension:table_tag", "yggdryl.telemetry");
+    // Include 75 KB of bulky low-priority custom metadata to verify automatic `< 65 KB` compaction on wire!
+    for i in 0..75 {
+        meta.insert(format!("bulky.attr_{i:02}"), "Z".repeat(1024));
+    }
+
+    let stored_payload: Arc<RwLock<Bytes>> = Arc::new(RwLock::new(Bytes::new()));
+    let stored_clone = Arc::clone(&stored_payload);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let store = Arc::clone(&stored_clone);
+            tokio::spawn(async move {
+                while let Some((method, target, hdrs, body)) = read_raw_http_request(&mut sock).await
+                {
+                    match (method.as_str(), target.as_str()) {
+                        ("POST", "/arrow/batches") => {
+                            let ct = hdrs
+                                .iter()
+                                .find(|(k, _)| k == "content-type")
+                                .map(|(_, v)| v.as_str())
+                                .unwrap_or("");
+                            assert_eq!(ct, ARROW_IPC_STREAM_CONTENT_TYPE);
+                            let (decoded_schema, decoded_batches, decoded_hdrs) =
+                                decode_arrow_stream_bytes(&body).unwrap();
+                            let schema_meta_bytes: usize = decoded_schema
+                                .metadata()
+                                .iter()
+                                .map(|(k, v)| k.len() + v.len())
+                                .sum();
+                            assert!(schema_meta_bytes <= MAX_METADATA_BYTES);
+                            assert_eq!(
+                                decoded_hdrs.get_yggdryl_meta("model_id"),
+                                Some("smollm2-135m-q4")
+                            );
+                            let rows: usize = decoded_batches.iter().map(RecordBatch::num_rows).sum();
+                            *store.write().unwrap() = Bytes::from(body);
+                            let ack = format!(r#"{{"ingested_rows":{rows}}}"#);
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                ack.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(ack.as_bytes()).await;
+                        }
+                        ("GET", "/arrow/batches") => {
+                            let payload = store.read().unwrap().clone();
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: {ARROW_IPC_STREAM_CONTENT_TYPE}\r\nX-Yggdryl-Engine: local-arrow\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                                payload.len()
+                            );
+                            let _ = sock.write_all(head.as_bytes()).await;
+                            let _ = sock.write_all(&payload).await;
+                        }
+                        _ => break,
+                    }
+                }
+            });
+        }
+    });
+
+    let session = HttpSession::new(
+        HttpSessionConfig::default().with_proxy(HttpProxyConfig::disabled()),
+    )
+    .unwrap();
+    let endpoint = format!("http://{addr}/arrow/batches");
+
+    // 1. POST Arrow batches with `< 65 KB` compacted Headers -> Schema::metadata()
+    let post_resp = session
+        .post_arrow_batches(&endpoint, &[batch1.clone(), batch2.clone()], Some(&meta))
+        .await
+        .unwrap()
+        .ensure_success()
+        .unwrap();
+    let post_ack: serde_json::Value = post_resp.json().unwrap();
+    assert_eq!(post_ack["ingested_rows"], 3);
+
+    // 2. Fetch Arrow batches back via GET and verify merged Headers + RecordBatch contents
+    let (fetched_hdrs, fetched_batches) = session.fetch_arrow_batches(&endpoint).await.unwrap();
+    assert!(fetched_hdrs.serialized_byte_size() <= MAX_METADATA_BYTES);
+    assert_eq!(
+        fetched_hdrs.get_yggdryl_meta("model_id"),
+        Some("smollm2-135m-q4")
+    );
+    assert_eq!(
+        fetched_hdrs.get(header_keys::META_URI),
+        Some("mem://hub/arrow_stream")
+    );
+    assert_eq!(
+        fetched_hdrs.get("ARROW:extension:table_tag"),
+        Some("yggdryl.telemetry")
+    );
+    assert_eq!(
+        fetched_hdrs.get_yggdryl_meta("engine"),
+        Some("local-arrow")
+    );
+    assert_eq!(fetched_batches.len(), 2);
+    let col0 = fetched_batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap();
+    assert_eq!(col0.value(0), 10);
+    assert_eq!(col0.value(1), 20);
+
+    // 3. Incremental streaming `RecordBatchStream` via `stream_arrow_batches`
+    let mut live_arrow = session.stream_arrow_batches(&endpoint).await.unwrap();
+    let mut streamed_rows = 0usize;
+    while let Some(rb) = live_arrow.next().await {
+        streamed_rows += rb.unwrap().num_rows();
+    }
+    assert_eq!(streamed_rows, 3);
+
+    // 4. Verify `ARROW1` Arrow IPC File magic fallback in `decode_arrow_stream_bytes`
+    let encoded_stream =
+        encode_batches_to_arrow_stream_bytes(std::slice::from_ref(&batch1), Some(&meta)).unwrap();
+    let (compact_schema, _, _) = decode_arrow_stream_bytes(&encoded_stream).unwrap();
+    let arrow_file_bytes = encode_batches_arrow_file(&compact_schema, &[batch1], 1024).unwrap();
+    assert_eq!(&arrow_file_bytes[..6], b"ARROW1");
+
+    let mock = MockHttpSession::new(HttpSessionConfig::default());
+    mock.enqueue(Ok(
+        MockWireResponse::new(200, Bytes::from(arrow_file_bytes))
+            .with_header(header_keys::CONTENT_TYPE, ARROW_IPC_FILE_CONTENT_TYPE),
+    ));
+    let mock_sess = HttpSession::Mock(mock);
+    let (file_hdrs, file_batches) = mock_sess
+        .fetch_arrow_batches("https://hub.yggdryl.test/table.arrow")
+        .await
+        .unwrap();
+    assert_eq!(file_batches.len(), 1);
+    assert_eq!(file_batches[0].num_rows(), 2);
+    assert_eq!(
+        file_hdrs.get_yggdryl_meta("model_id"),
+        Some("smollm2-135m-q4")
+    );
+}
+
+#[tokio::test]
+async fn test_http_response_and_base_uri_cp1252_utf8_text_optimistic_defaults_xxh3_and_headers() {
+    // Windows-1252 payload containing 0x80 (`€`), 0x93 (`“`), 0x94 (`”`), and 0xE9 (`é`)
+    let cp1252_payload: &[u8] = b"Price: \x80100 \x93Caf\xE9\x94";
+    let expected_utf8 = "Price: \u{20AC}100 \u{201C}Caf\u{00E9}\u{201D}";
+
+    // 1. `HttpResponse::text()` decodes Windows-1252 (both with explicit charset and automatic fallback) & pure UTF-8
+    let mock = MockHttpSession::new(HttpSessionConfig::default());
+    mock.enqueue(Ok(
+        MockWireResponse::new(200, Bytes::from_static(cp1252_payload))
+            .with_header("content-type", "text/plain; charset=windows-1252"),
+    ));
+    mock.enqueue(Ok(
+        MockWireResponse::new(200, Bytes::from_static(cp1252_payload))
+            .with_header("content-type", "text/plain"),
+    ));
+    mock.enqueue(Ok(
+        MockWireResponse::new(200, Bytes::from(expected_utf8.as_bytes().to_vec()))
+            .with_header("content-type", "text/plain; charset=utf-8"),
+    ));
+    let mock_sess = HttpSession::Mock(mock);
+
+    let r1 = mock_sess.get("https://legacy.yggdryl.test/cp1252-explicit.txt").await.unwrap();
+    assert_eq!(r1.text().unwrap(), expected_utf8);
+
+    let r2 = mock_sess.get("https://legacy.yggdryl.test/cp1252-auto.txt").await.unwrap();
+    assert_eq!(r2.text().unwrap(), expected_utf8);
+
+    let r3 = mock_sess.get("https://legacy.yggdryl.test/utf8.txt").await.unwrap();
+    assert_eq!(r3.text().unwrap(), expected_utf8);
+
+    // 2. `BaseURI::read_text()`, `xxh3_64()`, `xxh3_128()`, and `headers()` on `mem://`
+    let mem_cp1252 = URI::parse("mem://http_agent2_tests/legacy_notes.txt").unwrap();
+    mem_cp1252.write_bytes(cp1252_payload).await.unwrap();
+    assert_eq!(mem_cp1252.read_text().await.unwrap(), expected_utf8);
+    assert_eq!(
+        mem_cp1252.xxh3_64().await.unwrap(),
+        yggdryl::xxhash::xxh3_64(cp1252_payload)
+    );
+    assert_ne!(mem_cp1252.xxh3_128().await.unwrap(), 0);
+
+    let mem_hdrs = mem_cp1252.headers().await.unwrap();
+    assert_eq!(mem_hdrs.get(header_keys::META_SCHEME), Some("mem"));
+    assert_eq!(
+        mem_hdrs.get(header_keys::META_URI),
+        Some("mem://http_agent2_tests/legacy_notes.txt")
+    );
+    assert!(mem_hdrs.content_type().unwrap().starts_with("text/plain"));
+
+    // 3. Optimistic `read_text_or_default()` & `read_bytes_or_default()` on missing `mem://` and `file://` URIs
+    let missing_mem = URI::parse("mem://http_agent2_tests/does_not_exist_999.txt").unwrap();
+    assert_eq!(missing_mem.read_text_or_default().await.unwrap(), "");
+    assert!(missing_mem.read_bytes_or_default().await.unwrap().is_empty());
+
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let missing_file = URI::from_local_path(&tmp_dir.path().join("missing_config.toml"));
+    assert_eq!(missing_file.read_text_or_default().await.unwrap(), "");
+    assert!(missing_file.read_bytes_or_default().await.unwrap().is_empty());
+
+    let local_cp1252 = URI::from_local_path(&tmp_dir.path().join("euro_quote.csv"));
+    local_cp1252.write_bytes(cp1252_payload).await.unwrap();
+    assert_eq!(local_cp1252.read_text().await.unwrap(), expected_utf8);
+
+    // 4. `HttpUri::headers()` (and `URI::headers()` delegation!) optimistic `HEAD` request enrichment
+    let head_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let head_addr = head_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = head_listener.accept().await {
+            if let Some((method, target, _, _)) = read_raw_http_request(&mut sock).await {
+                assert_eq!(method, "HEAD");
+                assert_eq!(target, "/datasets/sales.parquet");
+                let frame = "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apache.parquet\r\nETag: \"parquet-42\"\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(frame.as_bytes()).await;
+            }
+        }
+    });
+
+    let http_uri = URI::parse(&format!("http://{head_addr}/datasets/sales.parquet")).unwrap();
+    let enriched_hdrs = http_uri.headers().await.unwrap();
+    assert_eq!(enriched_hdrs.etag(), Some("\"parquet-42\""));
+    assert_eq!(enriched_hdrs.content_length(), Some(4096));
+    assert_eq!(
+        enriched_hdrs.content_type(),
+        Some("application/vnd.apache.parquet")
+    );
+    assert_eq!(enriched_hdrs.get(header_keys::META_SCHEME), Some("http"));
+    assert_eq!(
+        enriched_hdrs.get(header_keys::META_URI),
+        Some(http_uri.canonical_string().as_str())
+    );
+}
+

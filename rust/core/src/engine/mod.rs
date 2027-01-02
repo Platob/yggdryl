@@ -30,7 +30,7 @@ pub use local::LocalEngine;
 #[cfg(not(target_arch = "wasm32"))]
 pub use router::Engine;
 pub use speculative::{BaseSpeculativeDrafter, PromptLookupDrafter, SpeculativeVerifyStats};
-pub use supervisor::EngineSupervisor;
+pub use supervisor::{AppliedWorkerBounds, EngineSupervisor, WorkerResourceBounds};
 
 /// Callback invoked for each streamed token chunk.
 pub type StreamCallback = Arc<dyn Fn(StreamChunk) + Send + Sync>;
@@ -126,6 +126,38 @@ pub struct EngineMetrics {
     pub cache_hits: u64,
     /// Cumulative tokens generated.
     pub total_tokens_generated: u64,
+}
+
+/// Detailed 64-bit nanosecond execution & memory profile captured by `LocalEngine::profile_generation`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalModelProfileReport {
+    /// Model identifier profiled.
+    pub model_id: String,
+    /// Cold model load duration in nanoseconds (`0` when the model was already resident).
+    pub load_ns: i64,
+    /// Time-to-first-token (tokenization + chunked prefill + initial sample) in nanoseconds.
+    pub ttft_ns: i64,
+    /// End-to-end generation duration (including cold load if triggered) in nanoseconds.
+    pub total_ns: i64,
+    /// Prompt tokens evaluated during prefill.
+    pub prompt_tokens: usize,
+    /// Generated completion tokens emitted during decode.
+    pub completion_tokens: usize,
+    /// Prefill throughput in tokens/sec.
+    pub prefill_tok_per_sec: f64,
+    /// Autoregressive decode throughput in tokens/sec.
+    pub decode_tok_per_sec: f64,
+    /// Effective worker CPU thread count used.
+    pub worker_threads: usize,
+    /// Effective micro-batch prefill chunk size in tokens.
+    pub prefill_chunk_size: usize,
+    /// Negotiated served context window in tokens.
+    pub served_context_tokens: usize,
+    /// Total non-yieldable committed bytes currently tracked in `MemoryLedger`.
+    pub ledger_committed_bytes: u64,
+    /// Total yieldable cache bytes currently tracked in `MemoryLedger`.
+    pub ledger_cache_bytes: u64,
 }
 
 /// Core abstract `BaseEngine` trait implemented by `LocalEngine`, `AwsEngine`, and `Engine`.

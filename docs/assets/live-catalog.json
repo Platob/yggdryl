@@ -1,5 +1,5 @@
 {
-  "generatedAtIso": "2027-01-02T07:19:29.170Z",
+  "generatedAtIso": "2027-01-02T11:02:01.760Z",
   "wasmAbiVersion": 1,
   "hardwareProfiles": {
     "apple_m4_max_64g": {
@@ -6710,7 +6710,7 @@
     },
     "branch_created": {
       "branch": "staging",
-      "snapshot_id": 1798874369109502200,
+      "snapshot_id": 1798887721670703900,
       "uri": "mem://docs_build/orders_v3"
     },
     "deletion_vector_commit": {
@@ -6718,15 +6718,15 @@
       "uri": "mem://docs_build/orders_v3"
     },
     "snapshots": {
-      "current_snapshot_id": 1798874369150678300,
+      "current_snapshot_id": 1798887721733345000,
       "snapshots": [
         {
           "added-rows": 3,
           "first-row-id": 1,
-          "manifest-list": "metadata/snap-1798874369109502100-01a2d5448c55.manifest-list.json",
+          "manifest-list": "metadata/snap-1798887721670703900-01a2d6104ac6.manifest-list.json",
           "schema-id": 0,
           "sequence-number": 1,
-          "snapshot-id": 1798874369109502200,
+          "snapshot-id": 1798887721670703900,
           "summary": {
             "added-records": "3",
             "branch": "main",
@@ -6735,17 +6735,17 @@
             "total-files-size": "4042",
             "total-records": "3"
           },
-          "timestamp-ms": 1798874369109,
-          "timestamp-ns": 1798874369109502200
+          "timestamp-ms": 1798887721670,
+          "timestamp-ns": 1798887721670703900
         },
         {
           "added-rows": 0,
           "first-row-id": 4,
-          "manifest-list": "metadata/snap-1798874369150678200-01a2d5448c7e.manifest-list.json",
-          "parent-snapshot-id": 1798874369109502200,
+          "manifest-list": "metadata/snap-1798887721733345100-01a2d6104b05.manifest-list.json",
+          "parent-snapshot-id": 1798887721670703900,
           "schema-id": 0,
           "sequence-number": 2,
-          "snapshot-id": 1798874369150678300,
+          "snapshot-id": 1798887721733345000,
           "summary": {
             "added-records": "0",
             "branch": "main",
@@ -6754,8 +6754,8 @@
             "total-files-size": "4042",
             "total-records": "3"
           },
-          "timestamp-ms": 1798874369150,
-          "timestamp-ns": 1798874369150678300
+          "timestamp-ms": 1798887721733,
+          "timestamp-ns": 1798887721733345000
         }
       ],
       "uri": "mem://docs_build/orders_v3"
@@ -6919,7 +6919,7 @@
   "mcpTools": [
     {
       "name": "yggdryl_sql",
-      "description": "Execute DuckDB 2.0 + Yggdryl Extension SQL (JOIN, CTE, WINDOW, PIVOT, QUALIFY, yggdryl_scan, yggdryl_iceberg, yggdryl_ls, yggdryl_glob, yggdryl_media_type, yggdryl_uuid_v7) over any URI or Iceberg v3 table with optional streaming export.",
+      "description": "Execute DuckDB 2.0 + Yggdryl Extension URI-native SQL & DML (SELECT, JOIN, MERGE INTO, WRITE INTO, yggdryl_scan, yggdryl_iceberg, yggdryl_ls, yggdryl_glob, yggdryl_xxh3_64, yggdryl_xxh3_128, yggdryl_uuid_v7, yggdryl_uuid_event) over any URI or Iceberg v3 table.",
       "keyParameters": [
         "query",
         "bindings?",
@@ -6930,9 +6930,10 @@
     },
     {
       "name": "yggdryl_data_read",
-      "description": "Stream rows from any tabular URI (.parquet, .arrow, .avro, .jsonl, .json, .csv, .tsv, .gz/.zst/.lz4, .zip#entry, folder, mem://, iceberg://) with 3-pass column resolution, SQL filter pushdown, and BySelector deduplication.",
+      "description": "Stream rows from any of Yggdryl's 10 tabular formats (.parquet, .arrow, .avro, .xlsx/.xlsm#Sheet, .jsonl, .json, .csv, .tsv, .gz/.zst/.lz4, .zip#entry, folder, mem://, iceberg://) with 3-pass column resolution, SQL filter pushdown, and BySelector deduplication.",
       "keyParameters": [
         "uri",
+        "sheet?",
         "select?",
         "where?",
         "by?",
@@ -6943,10 +6944,11 @@
     },
     {
       "name": "yggdryl_data_write",
-      "description": "Write JSON rows into any of Yggdryl's 9 table formats using append, overwrite, overwrite_range, append_by, merge_by, or error_if_exists with optimistic auto-create, auto-cast, and schema evolution.",
+      "description": "Write JSON rows into any of Yggdryl's 10 table formats (including Excel .xlsx sheets) using append, overwrite, overwrite_range, append_by, merge_by, or error_if_exists with <65 KB Arrow metadata compaction and UTF-8/CP-1252 sanitization.",
       "keyParameters": [
         "uri",
         "rows",
+        "sheet?",
         "mode?",
         "by?",
         "order_by?",
@@ -6956,10 +6958,11 @@
     },
     {
       "name": "yggdryl_data_convert",
-      "description": "Stream-convert or upsert any source table URI into any destination format, compression codec, .zip#entry, or Apache Iceberg v3 table using all 6 WriteModes.",
+      "description": "Stream-convert or upsert any source table URI into any destination format (Parquet, Arrow, Iceberg v3, Avro, Excel .xlsx, JSONL, CSV, TSV), compression codec, or .zip#entry using all 6 WriteModes.",
       "keyParameters": [
         "src_uri",
         "dst_uri",
+        "sheet?",
         "mode?",
         "by?",
         "compression?"
@@ -6967,7 +6970,7 @@
     },
     {
       "name": "yggdryl_uri_inspect",
-      "description": "Parse and inspect any URI, URL, URN, AWS ARN, or local path: returns canonical locator, scheme, MediaType<MimeType, MimeType>, chained codecs, inferred Arrow Schema, and optional ls/glob listing.",
+      "description": "Parse and inspect any URI, URL, URN, AWS ARN, or local path: returns canonical locator, scheme, <65 KB Headers, MediaType<MimeType, MimeType>, chained codecs, inferred Arrow Schema, and optional ls/glob listing.",
       "keyParameters": [
         "uri",
         "ls?",
@@ -7021,10 +7024,11 @@
     },
     {
       "name": "yggdryl_models",
-      "description": "Rank, plan, list, or inspect dense and sparse-MoE models on Yggdryl's 3-tier hardware topology (DeviceVram, HostRam, VolumeSsd) including negotiated power-of-two context, KV precision, and .gguf/.safetensors header inspection.",
+      "description": "Rank, plan, list, or inspect local 3-tier models (DeviceVram, HostRam, VolumeSsd) and live discovered AWS Bedrock & SageMaker models, including negotiated context, KV precision, and .gguf/.safetensors headers.",
       "keyParameters": [
         "action",
         "model?",
+        "provider?",
         "context?",
         "limit?"
       ]

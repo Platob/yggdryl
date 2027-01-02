@@ -10,6 +10,16 @@
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js",
       "default": "./dist/index.js"
+    },
+    "./universal": {
+      "types": "./dist/universal.d.ts",
+      "import": "./dist/universal.js",
+      "default": "./dist/universal.js"
+    },
+    "./browser": {
+      "types": "./dist/universal.d.ts",
+      "import": "./dist/universal.js",
+      "default": "./dist/universal.js"
     }
   },
   "files": [

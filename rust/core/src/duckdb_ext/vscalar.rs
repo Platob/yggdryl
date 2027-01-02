@@ -3,21 +3,31 @@
 //! - [`YggdrylUriSchemeScalar`] (`yggdryl_uri_scheme(uri)`)
 //! - [`YggdrylUriExtScalar`] (`yggdryl_uri_ext(uri)`)
 //! - [`YggdrylVariantGetScalar`] (`yggdryl_variant_get(blob_or_json, path)`)
-//! - [`YggdrylNowNsScalar`] (`yggdryl_now_ns()` -> 64-bit `TIMESTAMP_NS`).
+//! - [`YggdrylNowNsScalar`] (`yggdryl_now_ns()` -> 64-bit `TIMESTAMP_NS`)
+//! - [`YggdrylUuidV7Scalar`] (`yggdryl_uuid_v7()` / `uuid_v7()`)
+//! - [`YggdrylXxh3_64Scalar`] (`yggdryl_xxh3_64(payload)` / `xxh3_64(payload)`)
+//! - [`YggdrylXxh3_128Scalar`] (`yggdryl_xxh3_128(payload)` / `xxh3_128(payload)`)
+//! - [`YggdrylXxh64Scalar`] (`yggdryl_xxh64(payload [, seed])` / `xxh64(payload [, seed])`)
+//! - [`YggdrylUuidEventScalar`] (`yggdryl_uuid_event(ts_ns, [domain,] payload)` / `uuid_event(...)`)
+//! - [`YggdrylUuidTsNsScalar`] (`yggdryl_uuid_ts_ns(uuid)` / `uuid_ts_ns(uuid)`).
 
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, BinaryArray, LargeStringArray, RecordBatch, StringArray, TimestampNanosecondArray,
+    Array, BinaryArray, Int64Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray, UInt64Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use duckdb::core::{DataChunkHandle, LogicalTypeHandle, LogicalTypeId};
 use duckdb::vscalar::arrow::{ArrowFunctionSignature, VArrowScalar};
 use duckdb::vscalar::{ScalarFunctionSignature, VScalar};
 use duckdb::vtab::arrow::{WritableVector, write_arrow_array_to_vector};
 
 use crate::compression::strip_compression_extension;
-use crate::iceberg::monotonic_now_ns;
+use crate::iceberg::{
+    NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, monotonic_now_ns, normalize_to_nanos,
+};
 use crate::memory::VariantValue;
 use crate::uri::{BaseURI, URI};
 
@@ -29,6 +39,46 @@ fn extract_utf8_at(col: &dyn Array, i: usize) -> Option<&str> {
         Some(s.value(i))
     } else if let Some(ls) = col.as_any().downcast_ref::<LargeStringArray>() {
         Some(ls.value(i))
+    } else {
+        None
+    }
+}
+
+fn extract_bytes_at(col: &dyn Array, i: usize) -> Option<&[u8]> {
+    if col.is_null(i) {
+        return None;
+    }
+    if let Some(s) = col.as_any().downcast_ref::<StringArray>() {
+        Some(s.value(i).as_bytes())
+    } else if let Some(ls) = col.as_any().downcast_ref::<LargeStringArray>() {
+        Some(ls.value(i).as_bytes())
+    } else if let Some(b) = col.as_any().downcast_ref::<BinaryArray>() {
+        Some(b.value(i))
+    } else if let Some(lb) = col.as_any().downcast_ref::<LargeBinaryArray>() {
+        Some(lb.value(i))
+    } else {
+        None
+    }
+}
+
+fn extract_ts_ns_at(col: &dyn Array, i: usize) -> Option<i64> {
+    if col.is_null(i) {
+        return None;
+    }
+    if let Some(ts) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        Some(ts.value(i))
+    } else if let Some(ts) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+        Some(ts.value(i).saturating_mul(NANOS_PER_MICRO))
+    } else if let Some(ts) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        Some(ts.value(i).saturating_mul(NANOS_PER_MILLI))
+    } else if let Some(ts) = col.as_any().downcast_ref::<TimestampSecondArray>() {
+        Some(ts.value(i).saturating_mul(NANOS_PER_SEC))
+    } else if let Some(ia) = col.as_any().downcast_ref::<Int64Array>() {
+        Some(normalize_to_nanos(ia.value(i)))
+    } else if let Some(ua) = col.as_any().downcast_ref::<UInt64Array>() {
+        Some(normalize_to_nanos(ua.value(i).min(i64::MAX as u64) as i64))
+    } else if let Some(s) = extract_utf8_at(col, i) {
+        crate::expr::parse_str_timestamp_ns(s)
     } else {
         None
     }
@@ -299,6 +349,205 @@ impl VScalar for YggdrylUuidV7Scalar {
             .collect();
         let arr: Arc<dyn Array> = Arc::new(StringArray::from(vals));
         write_arrow_array_to_vector(&arr, output)
+    }
+}
+
+/// `yggdryl_xxh3_64(VARCHAR | BLOB | BIGINT) -> UBIGINT`.
+pub struct YggdrylXxh3_64Scalar;
+
+impl VArrowScalar for YggdrylXxh3_64Scalar {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![
+            ArrowFunctionSignature::exact(vec![DataType::Utf8], DataType::UInt64),
+            ArrowFunctionSignature::exact(vec![DataType::Binary], DataType::UInt64),
+            ArrowFunctionSignature::exact(vec![DataType::Int64], DataType::UInt64),
+        ]
+    }
+
+    fn invoke(
+        _state: &Self::State,
+        input: RecordBatch,
+    ) -> Result<Arc<dyn Array>, Box<dyn std::error::Error>> {
+        let col = input.column(0);
+        let arr = crate::xxhash::hash_arrow_array_xxh3(col.as_ref(), 0)?;
+        Ok(Arc::new(arr))
+    }
+}
+
+/// `yggdryl_xxh3_128(VARCHAR | BLOB) -> VARCHAR` (32-character lowercase hex digest).
+pub struct YggdrylXxh3_128Scalar;
+
+impl VArrowScalar for YggdrylXxh3_128Scalar {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![
+            ArrowFunctionSignature::exact(vec![DataType::Utf8], DataType::Utf8),
+            ArrowFunctionSignature::exact(vec![DataType::Binary], DataType::Utf8),
+        ]
+    }
+
+    fn invoke(
+        _state: &Self::State,
+        input: RecordBatch,
+    ) -> Result<Arc<dyn Array>, Box<dyn std::error::Error>> {
+        let col = input.column(0);
+        let out: Vec<Option<String>> = (0..input.num_rows())
+            .map(|i| extract_bytes_at(col.as_ref(), i).map(crate::xxhash::xxh3_128_hex))
+            .collect();
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
+
+/// `yggdryl_xxh64(VARCHAR | BLOB [, seed BIGINT]) -> UBIGINT`.
+pub struct YggdrylXxh64Scalar;
+
+impl VArrowScalar for YggdrylXxh64Scalar {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![
+            ArrowFunctionSignature::exact(vec![DataType::Utf8], DataType::UInt64),
+            ArrowFunctionSignature::exact(vec![DataType::Binary], DataType::UInt64),
+            ArrowFunctionSignature::exact(
+                vec![DataType::Utf8, DataType::Int64],
+                DataType::UInt64,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![DataType::Binary, DataType::Int64],
+                DataType::UInt64,
+            ),
+        ]
+    }
+
+    fn invoke(
+        _state: &Self::State,
+        input: RecordBatch,
+    ) -> Result<Arc<dyn Array>, Box<dyn std::error::Error>> {
+        let col = input.column(0);
+        let seed_col = if input.num_columns() >= 2 {
+            input.column(1).as_any().downcast_ref::<Int64Array>()
+        } else {
+            None
+        };
+        let out: Vec<Option<u64>> = (0..input.num_rows())
+            .map(|i| {
+                let bytes = extract_bytes_at(col.as_ref(), i)?;
+                let seed = match seed_col {
+                    Some(sc) => {
+                        if sc.is_null(i) {
+                            return None;
+                        }
+                        sc.value(i) as u64
+                    }
+                    None => 0u64,
+                };
+                Some(crate::xxhash::xxh64(bytes, seed))
+            })
+            .collect();
+        Ok(Arc::new(UInt64Array::from(out)))
+    }
+}
+
+/// `yggdryl_uuid_event(BIGINT | TIMESTAMP_NS, [domain VARCHAR,] payload VARCHAR | BLOB) -> VARCHAR`.
+pub struct YggdrylUuidEventScalar;
+
+impl VArrowScalar for YggdrylUuidEventScalar {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        let ts_ns = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        vec![
+            ArrowFunctionSignature::exact(
+                vec![DataType::Int64, DataType::Utf8],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![DataType::Int64, DataType::Binary],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![ts_ns.clone(), DataType::Utf8],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![ts_ns.clone(), DataType::Binary],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![DataType::Int64, DataType::Utf8, DataType::Utf8],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![DataType::Int64, DataType::Utf8, DataType::Binary],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![ts_ns.clone(), DataType::Utf8, DataType::Utf8],
+                DataType::Utf8,
+            ),
+            ArrowFunctionSignature::exact(
+                vec![ts_ns, DataType::Utf8, DataType::Binary],
+                DataType::Utf8,
+            ),
+        ]
+    }
+
+    fn invoke(
+        _state: &Self::State,
+        input: RecordBatch,
+    ) -> Result<Arc<dyn Array>, Box<dyn std::error::Error>> {
+        let ts_col = input.column(0);
+        let has_domain = input.num_columns() >= 3;
+        let payload_col = if has_domain {
+            input.column(2)
+        } else {
+            input.column(1)
+        };
+        let out: Vec<Option<String>> = (0..input.num_rows())
+            .map(|i| {
+                let ts_ns = extract_ts_ns_at(ts_col.as_ref(), i)?;
+                let dom = if has_domain {
+                    extract_utf8_at(input.column(1).as_ref(), i)?
+                } else {
+                    "event"
+                };
+                let bytes = extract_bytes_at(payload_col.as_ref(), i)?;
+                Some(crate::uuid_ext::uuid_for_event(ts_ns, dom, bytes).to_string())
+            })
+            .collect();
+        Ok(Arc::new(StringArray::from(out)))
+    }
+}
+
+/// `yggdryl_uuid_ts_ns(VARCHAR) -> BIGINT` (64-bit UTC nanosecond timestamp extracted from UUIDv7).
+pub struct YggdrylUuidTsNsScalar;
+
+impl VArrowScalar for YggdrylUuidTsNsScalar {
+    type State = ();
+
+    fn signatures() -> Vec<ArrowFunctionSignature> {
+        vec![ArrowFunctionSignature::exact(
+            vec![DataType::Utf8],
+            DataType::Int64,
+        )]
+    }
+
+    fn invoke(
+        _state: &Self::State,
+        input: RecordBatch,
+    ) -> Result<Arc<dyn Array>, Box<dyn std::error::Error>> {
+        let col = input.column(0);
+        let out: Vec<Option<i64>> = (0..input.num_rows())
+            .map(|i| {
+                let raw = extract_utf8_at(col.as_ref(), i)?;
+                let u = crate::uuid_ext::parse_uuid_flexible(raw)?;
+                crate::uuid_ext::extract_uuid_v7_timestamp_ns(&u)
+            })
+            .collect();
+        Ok(Arc::new(Int64Array::from(out)))
     }
 }
 

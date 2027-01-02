@@ -9,12 +9,15 @@ use async_trait::async_trait;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
+use crate::aws::bedrock::{fallback_bedrock_region_for, resolve_bedrock_region_and_model_id};
+use crate::aws::error::AwsApiError;
 use crate::aws::{Arl, Arn, AwsBackend, AwsConfig, AwsContext, AwsService};
 use crate::engine::{
     BaseEngine, EngineKind, EngineMetrics, EngineStatus, ExecutionTarget, LoadedModel,
     StreamCallback,
 };
 use crate::error::{Error, Result};
+use crate::http::HttpHeaders;
 use crate::llm::{
     FinishReason, GenerationRequest, GenerationResponse, Role, StreamChunk, TokenUsage,
 };
@@ -149,7 +152,10 @@ impl AwsEngine {
         )))
     }
 
-    fn resolve_endpoint(&self, spec: &ModelSpec) -> Result<(ExecutionTarget, AwsService, Arl)> {
+    /// Resolves `(ExecutionTarget, AwsService, Arl)` for `spec`, automatically routing cross-region
+    /// Bedrock inference profiles (e.g. `eu.amazon.nova-micro-v1:0` -> `eu-central-1` when default S3
+    /// region is `eu-central-2`) and `<region>::<model_id>` / ARN tags.
+    pub fn resolve_endpoint(&self, spec: &ModelSpec) -> Result<(ExecutionTarget, AwsService, Arl)> {
         let cfg = self.aws.config();
         match &spec.location {
             ModelLocation::AwsSageMaker { endpoint_name } => {
@@ -167,11 +173,9 @@ impl AwsEngine {
             }
             ModelLocation::AwsBedrock { model_id } => {
                 let ep = cfg.endpoint_for(&AwsService::BedrockRuntime);
-                let arl = if model_id.starts_with("arn:") {
-                    Arn::parse(model_id)?.to_arl(&cfg.region, ep)?
-                } else {
-                    Arl::bedrock_converse(&cfg.region, model_id, ep)?
-                };
+                let (bedrock_region, clean_model_id) =
+                    resolve_bedrock_region_and_model_id(&cfg.region, model_id);
+                let arl = Arl::bedrock_converse(&bedrock_region, &clean_model_id, ep)?;
                 Ok((
                     ExecutionTarget::AwsBedrock,
                     AwsService::BedrockRuntime,
@@ -189,14 +193,97 @@ impl AwsEngine {
                 }
                 AwsBackend::Bedrock => {
                     let ep = cfg.endpoint_for(&AwsService::BedrockRuntime);
+                    let (bedrock_region, clean_model_id) = resolve_bedrock_region_and_model_id(
+                        &cfg.region,
+                        &cfg.default_remote_model,
+                    );
                     Ok((
                         ExecutionTarget::AwsBedrock,
                         AwsService::BedrockRuntime,
-                        Arl::bedrock_converse(&cfg.region, &cfg.default_remote_model, ep)?,
+                        Arl::bedrock_converse(&bedrock_region, &clean_model_id, ep)?,
                     ))
                 }
             },
         }
+    }
+    async fn send_signed_payload(
+        &self,
+        signing_service: &AwsService,
+        arl: &Arl,
+        payload_bytes: &[u8],
+    ) -> Result<std::result::Result<Value, AwsApiError>> {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+
+        if let Some(signed_hmap) = self
+            .aws
+            .sign_uri_headers(
+                signing_service,
+                "POST",
+                arl,
+                arl.region(),
+                payload_bytes,
+                &[("content-type", "application/json")],
+            )
+            .await?
+        {
+            headers.extend(signed_hmap);
+        }
+
+        let resp = self
+            .client
+            .post(arl.to_string())
+            .headers(headers)
+            .body(payload_bytes.to_vec())
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status_code = resp.status().as_u16();
+            let resp_hdrs = HttpHeaders::from_reqwest_header_map(resp.headers());
+            let err_bytes = resp.bytes().await.unwrap_or_default();
+            return Ok(Err(AwsApiError::parse(
+                signing_service.config_key(),
+                status_code,
+                Some(&resp_hdrs),
+                &err_bytes,
+            )));
+        }
+
+        let val: Value = resp.json().await?;
+        Ok(Ok(val))
+    }
+
+    fn try_upgrade_bedrock_inference_profile_arl(&self, spec: &ModelSpec) -> Option<Arl> {
+        let cfg = self.aws.config();
+        let raw_model_id = match &spec.location {
+            ModelLocation::AwsBedrock { model_id } => model_id.as_str(),
+            _ => cfg.default_remote_model.as_str(),
+        };
+        let (cur_region, clean_id) =
+            resolve_bedrock_region_and_model_id(&cfg.region, raw_model_id);
+        let lower = clean_id.to_ascii_lowercase();
+        if lower.is_empty()
+            || lower.starts_with("eu.")
+            || lower.starts_with("us.")
+            || lower.starts_with("apac.")
+            || lower.starts_with("global.")
+            || lower.starts_with("arn:")
+        {
+            return None;
+        }
+        let reg_lower = cur_region.to_ascii_lowercase();
+        let geo_prefix = if reg_lower.starts_with("eu-") {
+            "eu"
+        } else if reg_lower.starts_with("ap-") {
+            "apac"
+        } else {
+            "us"
+        };
+        let upgraded_id = format!("{geo_prefix}.{clean_id}");
+        let hub_region = fallback_bedrock_region_for(&cur_region);
+        let ep = cfg.endpoint_for(&AwsService::BedrockRuntime);
+        Arl::bedrock_converse(hub_region, &upgraded_id, ep).ok()
     }
 }
 
@@ -274,39 +361,32 @@ impl BaseEngine for AwsEngine {
         };
         let payload_bytes = serde_json::to_vec(&payload_json)?;
 
-        let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-
-        if let Some(signed_hmap) = self
-            .aws
-            .sign_uri_headers(
-                &signing_service,
-                "POST",
-                &arl,
-                None,
-                &payload_bytes,
-                &[("content-type", "application/json")],
-            )
+        let json_body = match self
+            .send_signed_payload(&signing_service, &arl, &payload_bytes)
             .await?
         {
-            headers.extend(signed_hmap);
-        }
+            Ok(val) => val,
+            Err(api_err) => {
+                let msg_lower = api_err.message.to_ascii_lowercase();
+                let needs_profile = target == ExecutionTarget::AwsBedrock
+                    && api_err.status == 400
+                    && (msg_lower.contains("inference profile")
+                        || msg_lower.contains("on-demand throughput"));
+                if needs_profile {
+                    if let Some(upgraded_arl) = self.try_upgrade_bedrock_inference_profile_arl(spec)
+                    {
+                        self.send_signed_payload(&signing_service, &upgraded_arl, &payload_bytes)
+                            .await?
+                            .map_err(|e| e.to_engine_error())?
+                    } else {
+                        return Err(api_err.to_engine_error());
+                    }
+                } else {
+                    return Err(api_err.to_engine_error());
+                }
+            }
+        };
 
-        let resp = self
-            .client
-            .post(arl.to_string())
-            .headers(headers)
-            .body(payload_bytes)
-            .send()
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            return Err(Error::Engine(format!("AWS {target} HTTP {status}: {err_body}")));
-        }
-
-        let json_body: Value = resp.json().await?;
         let (content, usage) = Self::parse_response(&json_body)?;
 
         if let Some(cb) = &on_chunk {

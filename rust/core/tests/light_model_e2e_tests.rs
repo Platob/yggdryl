@@ -95,3 +95,66 @@ async fn light_model_e2e_hf_cache_candle_chat_and_cache_hit() {
     assert_eq!(metrics.local_requests, 1);
     assert_eq!(metrics.cache_hits, 1);
 }
+
+#[tokio::test]
+async fn larger_local_model_qwen25_0_5b_profiled_within_worker_resource_bounds() {
+    use yggdryl::engine::{EngineSupervisor, LocalEngine, WorkerResourceBounds};
+    use yggdryl::llm::{ChatMessage, GenerationRequest};
+    use yggdryl::model::{BaseModel, ModelPresets};
+
+    if std::env::var("YGGDRYL_PROFILE_LARGER_LOCAL_MODEL")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        return;
+    }
+
+    let supervisor = Arc::new(EngineSupervisor::discover());
+    let bounds = WorkerResourceBounds::default();
+    let local_engine = LocalEngine::with_supervisor(4, Arc::clone(&supervisor));
+    let applied = local_engine.apply_worker_bounds(&bounds);
+
+    let qwen_05b = ModelPresets::qwen25_0_5b_q4();
+    let req = GenerationRequest::new(vec![ChatMessage::user(
+        "Explain Apache Arrow zero-copy columnar memory in one concise sentence.",
+    )])
+    .with_config(GenerationConfig::deterministic(28));
+
+    let (cold_resp, cold_prof) = local_engine
+        .profile_generation(qwen_05b.spec(), &req)
+        .await
+        .expect("cold-load & profile larger 500M local Qwen2.5-0.5B-Instruct Q4_K_M model");
+
+    println!(
+        "[LARGER MODEL COLD PROFILE] {}\n  Applied Bounds: threads={} prefill_chunk={} high_ram_pressure={}\n  Reply: {}",
+        serde_json::to_string_pretty(&cold_prof).unwrap(),
+        applied.recommended_threads,
+        applied.recommended_prefill_chunk_size,
+        applied.high_ram_pressure,
+        cold_resp.content.trim()
+    );
+
+    // Run warm second pass to measure pure resident prefill + decode throughput (`load_ns == 0`)!
+    let warm_req = GenerationRequest::new(vec![ChatMessage::user(
+        "What is 12 * 12? Answer briefly.",
+    )])
+    .with_config(GenerationConfig::deterministic(16));
+    let (warm_resp, warm_prof) = local_engine
+        .profile_generation(qwen_05b.spec(), &warm_req)
+        .await
+        .expect("warm resident profile on Qwen2.5-0.5B-Instruct Q4_K_M");
+
+    println!(
+        "[LARGER MODEL WARM PROFILE] {}\n  Warm Reply: {}",
+        serde_json::to_string_pretty(&warm_prof).unwrap(),
+        warm_resp.content.trim()
+    );
+
+    assert!(!cold_resp.content.trim().is_empty());
+    assert!(!warm_resp.content.trim().is_empty());
+    assert!(cold_prof.decode_tok_per_sec > 0.0);
+    assert_eq!(warm_prof.load_ns, 0);
+    assert!(warm_prof.decode_tok_per_sec > 0.0);
+    assert!(warm_prof.ledger_committed_bytes > 200 * 1024 * 1024);
+}

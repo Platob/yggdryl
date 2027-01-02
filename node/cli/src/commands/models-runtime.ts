@@ -12,7 +12,7 @@ import {
 import { asRecord, isRecord, pickArr, pickBool, pickNum, pickStr } from "../lib/normalize.js";
 import { DaemonRpcError } from "../server/types.js";
 
-function formatPlacementModeLabel(rawMode: unknown, isRemote = false): string {
+function formatPlacementModeLabel(rawMode: unknown, remoteLabel?: string): string {
   if (typeof rawMode === "string" && rawMode.trim().length > 0) {
     return rawMode;
   }
@@ -28,12 +28,12 @@ function formatPlacementModeLabel(rawMode: unknown, isRemote = false): string {
       case "streamed_from_ssd":
         return "3-Tier SSD";
       case "unfit":
-        return isRemote ? "AWS Cloud" : "unfit";
+        return remoteLabel ?? "unfit";
       default:
         if (kind) return kind;
     }
   }
-  return isRemote ? "AWS Cloud" : "3-tier";
+  return remoteLabel ?? "3-tier";
 }
 
 function renderModelRows(ctx: CliContext, title: string, items: Record<string, unknown>[], includeRank = false): void {
@@ -52,7 +52,11 @@ function renderModelRows(ctx: CliContext, title: string, items: Record<string, u
     const caps = asRecord(spec["capabilities"]);
     const loc = asRecord(spec["location"]);
     const locKind = pickStr(loc, "kind");
-    const isRemote = locKind === "aws_bedrock" || locKind === "aws_sagemaker";
+    const providerStr = (pickStr(m, "provider") ?? pickStr(spec, "provider") ?? "").toLowerCase();
+    const isSageMaker = locKind === "aws_sagemaker" || providerStr === "sagemaker";
+    const isBedrock = locKind === "aws_bedrock" || providerStr === "bedrock" || providerStr === "aws";
+    const isRemote = isSageMaker || isBedrock;
+    const remoteLabel = isSageMaker ? "AWS SageMaker" : isBedrock ? "AWS Bedrock" : undefined;
 
     const activeCtx =
       pickNum(m, "activeContext", "active_context", "context", "contextTokens", "negotiatedContext") ??
@@ -104,7 +108,7 @@ function renderModelRows(ctx: CliContext, title: string, items: Record<string, u
           pickNum(m, "paramsMillions", "params_millions", "params") ??
             pickNum(spec, "params_millions", "paramsMillions"),
         ),
-      placement: formatPlacementModeLabel(rawMode, isRemote),
+      placement: formatPlacementModeLabel(rawMode, remoteLabel),
       speed: isRemote && !tps ? "cloud" : formatTokPerSec(tps),
       context: isRemote && !activeCtx ? formatContextTokens(maxCtx ?? 0) : formatContextUsage(activeCtx, maxCtx),
       kv: kvRaw.toUpperCase(),
@@ -136,13 +140,21 @@ function renderModelRows(ctx: CliContext, title: string, items: Record<string, u
 
 export async function runModelsList(
   ctx: CliContext,
-  opts: { all?: boolean; hidden?: boolean; sort?: string; family?: string; json?: boolean },
+  opts: {
+    all?: boolean;
+    hidden?: boolean;
+    provider?: string;
+    sort?: string;
+    family?: string;
+    json?: boolean;
+  },
 ): Promise<void> {
   const result = await ctx.transport.call<Record<string, unknown>>(
     "models.list",
     {
       all: Boolean(opts.all),
       hidden: Boolean(opts.hidden),
+      ...(opts.provider ? { provider: opts.provider } : {}),
       sort: opts.sort,
       family: opts.family,
     },
@@ -157,7 +169,8 @@ export async function runModelsList(
   const items = Array.isArray(result)
     ? (result as Record<string, unknown>[])
     : pickArr<Record<string, unknown>>(result, "models", "items");
-  renderModelRows(ctx, `Managed Models (${items.length})`, items, false);
+  const providerSuffix = opts.provider ? ` [provider: ${opts.provider}]` : "";
+  renderModelRows(ctx, `Managed Models (${items.length})${providerSuffix}`, items, false);
 }
 
 export async function runModelsRecommend(
@@ -243,7 +256,13 @@ export async function runModelsShow(
   const geom = asRecord(result["geometry"] ?? spec["geometry"] ?? {});
   const caps = asRecord(spec["capabilities"]);
   const loc = asRecord(spec["location"]);
-  const isRemote = pickStr(loc, "kind") === "aws_bedrock" || pickStr(loc, "kind") === "aws_sagemaker";
+  const locKind = pickStr(loc, "kind");
+  const remoteLabel =
+    locKind === "aws_sagemaker"
+      ? "AWS SageMaker"
+      : locKind === "aws_bedrock"
+        ? "AWS Bedrock"
+        : undefined;
 
   const id =
     pickStr(result, "id", "modelId", "model_id", "name") ??
@@ -268,7 +287,7 @@ export async function runModelsShow(
   const sizeBytes = pickNum(result, "sizeBytes", "size_bytes", "weightsBytes", "weights_bytes", "total_weight_bytes");
   const mode = formatPlacementModeLabel(
     plan["mode"] ?? plan["placementMode"] ?? plan["placement_mode"] ?? result["placementMode"] ?? result["mode"],
-    isRemote,
+    remoteLabel,
   );
   const tps =
     pickNum(plan, "tokPerSec", "tok_per_sec", "estimatedTokPerSec", "estimated_decode_tok_per_sec") ??

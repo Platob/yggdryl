@@ -522,6 +522,46 @@ impl BaseURI for HttpUri {
             Err(_) => Ok(false),
         }
     }
+
+    async fn headers(&self) -> Result<crate::http::Headers> {
+        let media = self.media_type();
+        let mut fallback = crate::http::Headers::new();
+        fallback.set_media_type(&media);
+        fallback.insert(crate::http::header_keys::META_URI, self.canonical_string());
+        fallback.insert(crate::http::header_keys::META_SCHEME, self.scheme());
+        fallback.insert(
+            crate::http::header_keys::META_MEDIA_TYPE,
+            media.encoding.as_str(),
+        );
+        fallback.compact_to_max_bytes(crate::http::MAX_METADATA_BYTES);
+
+        let Ok(http_url) = self.to_http_url() else {
+            return Ok(fallback);
+        };
+
+        match global_http_session().head(http_url.as_str()).await {
+            Ok(resp) if resp.is_success() || matches!(resp.status.as_u16(), 405 | 501) => {
+                let mut hdrs = resp.headers;
+                if !hdrs.contains(crate::http::header_keys::CONTENT_TYPE) {
+                    hdrs.set_media_type(&media);
+                }
+                hdrs.insert(crate::http::header_keys::META_URI, self.canonical_string());
+                hdrs.insert(crate::http::header_keys::META_SCHEME, self.scheme());
+                hdrs.insert_if_missing(
+                    crate::http::header_keys::META_MEDIA_TYPE,
+                    media.encoding.as_str(),
+                );
+                hdrs.compact_to_max_bytes(crate::http::MAX_METADATA_BYTES);
+                Ok(hdrs)
+            }
+            Ok(resp) => {
+                resp.ensure_success()?;
+                Ok(fallback)
+            }
+            Err(Error::Unsupported(_)) => Ok(fallback),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 #[async_trait]

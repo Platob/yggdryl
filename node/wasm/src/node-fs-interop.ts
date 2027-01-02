@@ -10,6 +10,8 @@ const WASM_SINGLE_FILE_EXTENSIONS = [
   ".ipc",
   ".feather",
   ".avro",
+  ".xlsx",
+  ".xlsm",
   ".jsonl",
   ".ndjson",
   ".json",
@@ -28,14 +30,19 @@ export interface ResolvedLocalTarget {
 /**
  * Classifies a URI or local path into `"mem"` (handled natively inside WASM `Mrl`),
  * `"file"` (single-file optimistic Node FS <-> WASM `Uint8Array` bridge), or `"unsupported"`
- * (remote `s3://`, `https://`, `hf://`, `iceberg://`, `.zip#entry`, or `.zst` C-codec -> native daemon).
+ * (remote `s3://`, `https://`, `hf://`, `iceberg://`, `.zip#entry`, `#Sheet`, or `.zst` C-codec -> native daemon).
  */
 export function classifyWasmStorageUri(rawUri: string, cwd: string = process.cwd()): ResolvedLocalTarget {
   const trimmed = rawUri.trim();
   if (!trimmed) return { kind: "unsupported", uri: rawUri };
 
   const lower = trimmed.toLowerCase();
-  if (lower.includes(".zip#") || lower.includes("?entry=") || lower.endsWith(".zst")) {
+  if (
+    lower.includes(".zip#") ||
+    lower.includes("?entry=") ||
+    lower.includes("?sheet=") ||
+    lower.endsWith(".zst")
+  ) {
     return { kind: "unsupported", uri: trimmed };
   }
 
@@ -45,6 +52,7 @@ export function classifyWasmStorageUri(rawUri: string, cwd: string = process.cwd
 
   if (
     lower.startsWith("s3://") ||
+    lower.startsWith("s3tables://") ||
     lower.startsWith("http://") ||
     lower.startsWith("https://") ||
     lower.startsWith("hf://") ||
@@ -69,6 +77,9 @@ export function classifyWasmStorageUri(rawUri: string, cwd: string = process.cwd
 
   // Plain local path (Windows drive C:\... or relative/POSIX path)
   if (!trimmed.includes("://")) {
+    if (trimmed.includes("#") || trimmed.includes("?")) {
+      return { kind: "unsupported", uri: trimmed };
+    }
     const resolved = path.resolve(cwd, trimmed);
     return { kind: "file", uri: trimmed, filePath: resolved };
   }
@@ -429,9 +440,9 @@ export async function inspectLocalModelHeaderViaWasm(
     const st = await fh.stat();
     if (!st.isFile() || st.size < 16) return null;
     const cap = Math.min(st.size, 4 * 1024 * 1024);
-    const buf = Buffer.allocUnsafe(cap);
+    const buf = new Uint8Array(cap);
     const { bytesRead } = await fh.read(buf, 0, cap, 0);
-    const slice = new Uint8Array(buf.buffer, buf.byteOffset, bytesRead);
+    const slice = buf.subarray(0, bytesRead);
     const lower = filePath.toLowerCase();
     const fmt = lower.endsWith(".safetensors") ? "safetensors" : lower.endsWith(".gguf") ? "gguf" : "auto";
     return wasm.inspectModelHeaderBytes(slice, fmt);

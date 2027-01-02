@@ -429,20 +429,29 @@ impl DaemonService {
             "agents.moe" => self.rpc_agents_moe(&params).await,
             "agents.chat" => self.rpc_agents_chat(&params).await,
 
-            // Universal Data I/O
-            "data.read" => self.rpc_data_read(&params).await,
-            "data.write" => self.rpc_data_write(&params).await,
-            "data.convert" => self.rpc_data_convert(&params).await,
-            "data.schema" => self.rpc_data_schema(&params).await,
-            "data.stats" => self.rpc_data_stats(&params).await,
-            "data.ls" => self.rpc_data_ls(&params).await,
-            "data.glob" => self.rpc_data_glob(&params).await,
-            "data.compress" => self.rpc_data_compress(&params).await,
-            "data.decompress" => self.rpc_data_decompress(&params).await,
-            "data.zip" => self.rpc_data_zip(&params).await,
+            // Universal Data, Table & Filesystem I/O
+            "data.read" | "table.read" => self.rpc_data_read(&params).await,
+            "data.write" | "table.write" => self.rpc_data_write(&params).await,
+            "data.convert" | "table.convert" => self.rpc_data_convert(&params).await,
+            "data.schema" | "table.schema" => self.rpc_data_schema(&params).await,
+            "data.stats" | "table.stats" => self.rpc_data_stats(&params).await,
+            "table.compact" => self.rpc_table_compact(&params).await,
+            "data.ls" | "fs.ls" => self.rpc_data_ls(&params).await,
+            "data.glob" | "fs.glob" => self.rpc_data_glob(&params).await,
+            "data.compress" | "fs.compress" => self.rpc_data_compress(&params).await,
+            "data.decompress" | "fs.decompress" => self.rpc_data_decompress(&params).await,
+            "data.zip" | "fs.zip" => self.rpc_data_zip(&params).await,
+            "fs.cat" => self.rpc_fs_cat(&params).await,
+            "fs.put" => self.rpc_fs_put(&params).await,
+            "fs.cp" => self.rpc_fs_cp(&params).await,
+            "fs.mv" => self.rpc_fs_mv(&params).await,
+            "fs.rm" => self.rpc_fs_rm(&params).await,
+            "fs.stat" => self.rpc_fs_stat(&params).await,
+            "fs.hash" | "xxhash.hash" => self.rpc_fs_hash(&params).await,
 
-            // DuckDB 2.0 SQL
+            // DuckDB 2.0 SQL & Extension Info
             "sql.query" => self.rpc_sql_query(&params).await,
+            "sql.duckdb_ext_info" => self.rpc_sql_duckdb_ext_info(),
 
             // Apache Iceberg v3
             "iceberg.inspect" => self.rpc_iceberg_inspect(&params).await,
@@ -491,12 +500,16 @@ impl DaemonService {
             "ai_memory.compact" => self.rpc_ai_memory_compact(&params).await,
             "dram.status" => self.rpc_dram_status().await,
             "dram.gc" => self.rpc_dram_gc().await,
+            "dram.defragment" => self.rpc_dram_defragment().await,
 
             // URI & MediaType, Cloud, Config, MCP
             "uri.inspect" => self.rpc_uri_inspect(&params).await,
             "aws.status" => self.rpc_aws_status(&params),
             "aws.validate" => self.rpc_aws_validate(&params).await,
             "aws.s3tables" => self.rpc_aws_s3tables(&params).await,
+            "aws.iam" => self.rpc_aws_iam(&params).await,
+            "aws.sso" => self.rpc_aws_sso(&params).await,
+            "aws.bedrock" => self.rpc_aws_bedrock(&params).await,
             "hf.status" => self.rpc_hf_status(),
             "hf.configure" => self.rpc_hf_configure(&params).await,
             "config.show" => self.rpc_config_show(),
@@ -1333,6 +1346,10 @@ impl DaemonService {
         let show_hidden = opt_bool(params, "hidden").unwrap_or(false);
         let sort_by = opt_str(params, "sort").unwrap_or("id").to_ascii_lowercase();
         let family_filter = opt_str(params, "family").map(|s| s.to_ascii_lowercase());
+        let provider_filter = opt_str(params, "provider")
+            .unwrap_or("all")
+            .trim()
+            .to_ascii_lowercase();
 
         let (hidden_set, drafters, contexts, sampling) = self
             .overrides
@@ -1358,9 +1375,51 @@ impl DaemonService {
             BTreeSet::new()
         };
 
-        let specs = self.all_candidate_specs(include_all);
+        let mut specs = self.all_candidate_specs(include_all);
+
+        // Dynamically append TTL-cached live AWS Bedrock & SageMaker models when connected to AWS!
+        let wants_aws = !matches!(provider_filter.as_str(), "local" | "hf" | "gguf");
+        if wants_aws {
+            let mut aws_cfg = self.current_config().aws;
+            if aws_cfg.has_credential_source() {
+                aws_cfg.enabled = true;
+            }
+            let ctx = if !global_aws_context().config().enabled && aws_cfg.enabled {
+                Arc::new(yggdryl::aws::AwsContext::new(aws_cfg)?)
+            } else {
+                global_aws_context()
+            };
+            if ctx.resolve_credentials_sync().is_some()
+                || matches!(
+                    provider_filter.as_str(),
+                    "aws" | "bedrock" | "sagemaker"
+                )
+            {
+                if let Ok(live_aws_models) = yggdryl::aws::discover_aws_llm_models(&ctx).await {
+                    for m in live_aws_models {
+                        if !specs.iter().any(|existing| existing.id == m.id) {
+                            specs.push(m);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut rows: Vec<(ModelSpec, yggdryl::hardware::PlacementPlan, bool)> = Vec::new();
         for spec in specs {
+            let is_bedrock = matches!(spec.location, ModelLocation::AwsBedrock { .. });
+            let is_sagemaker = matches!(spec.location, ModelLocation::AwsSageMaker { .. });
+            let is_aws = is_bedrock || is_sagemaker || matches!(spec.location, ModelLocation::AwsS3 { .. });
+            let matches_provider = match provider_filter.as_str() {
+                "local" => !is_bedrock && !is_sagemaker,
+                "aws" => is_aws,
+                "bedrock" => is_bedrock,
+                "sagemaker" => is_sagemaker,
+                _ => true,
+            };
+            if !matches_provider {
+                continue;
+            }
             let is_hidden = hidden_set.contains(&spec.id);
             if is_hidden && !show_hidden {
                 continue;
@@ -2798,6 +2857,7 @@ impl DaemonService {
             ..Default::default()
         };
         ropts.format.iceberg_branch = opt_str(params, "branch").map(ToString::to_string);
+        ropts.format.excel_sheet = opt_str(params, "sheet").map(ToString::to_string);
 
         let mut batches = if let Some(fmt_str) = opt_str(params, "format") {
             let fmt = parse_table_format(fmt_str)?;
@@ -2909,10 +2969,14 @@ impl DaemonService {
     async fn rpc_data_convert(&self, params: &Value) -> Result<Value> {
         let src_uri = opt_str(params, "src_uri")
             .or_else(|| opt_str(params, "source_uri"))
+            .or_else(|| opt_str(params, "sourceUri"))
+            .or_else(|| opt_str(params, "source"))
             .or_else(|| opt_str(params, "from"))
             .ok_or_else(|| Error::Config("data.convert requires 'src_uri'".to_string()))?;
         let dst_uri = opt_str(params, "dst_uri")
             .or_else(|| opt_str(params, "target_uri"))
+            .or_else(|| opt_str(params, "targetUri"))
+            .or_else(|| opt_str(params, "target"))
             .or_else(|| opt_str(params, "to"))
             .ok_or_else(|| Error::Config("data.convert requires 'dst_uri'".to_string()))?;
 
@@ -2922,12 +2986,16 @@ impl DaemonService {
         };
         let projection = opt_string_vec(params, "select")
             .or_else(|| opt_string_vec(params, "columns"));
-        let ropts = TableReadOptions {
+        let mut ropts = TableReadOptions {
             projection,
             filter,
             limit: opt_usize(params, "limit"),
             ..Default::default()
         };
+        ropts.format.excel_sheet = opt_str(params, "source_sheet")
+            .or_else(|| opt_str(params, "sourceSheet"))
+            .or_else(|| opt_str(params, "sheet"))
+            .map(ToString::to_string);
 
         let in_stream =
             if let Some(sfmt) = opt_str(params, "src_format").or_else(|| opt_str(params, "source_format"))
@@ -2947,7 +3015,10 @@ impl DaemonService {
                 Table::open(dst_uri).await?
             };
 
-        let wopts = build_table_write_options(params, WriteMode::Overwrite)?;
+        let mut wopts = build_table_write_options(params, WriteMode::Overwrite)?;
+        if let Some(ts) = opt_str(params, "target_sheet").or_else(|| opt_str(params, "targetSheet")) {
+            wopts.format.excel_sheet = Some(ts.to_string());
+        }
         let rep = dst_tbl.write_arrow_stream(in_stream, &wopts).await?;
         if let Some(parts) = opt_string_vec(params, "partition_by") {
             maybe_apply_iceberg_partition_by(&dst_tbl, &parts).await?;
@@ -3009,6 +3080,191 @@ impl DaemonService {
             "column_count": st.column_count,
             "total_bytes": st.total_bytes,
             "file_count": st.file_count,
+        }))
+    }
+
+    async fn rpc_table_compact(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let chunk_rows = opt_usize(params, "target_chunk_rows")
+            .or_else(|| opt_usize(params, "chunk_rows"))
+            .or_else(|| opt_usize(params, "chunkRows"))
+            .unwrap_or(65_536);
+        let tbl = if let Some(fmt) = opt_str(params, "format") {
+            Table::open_with_format(URI::parse(uri_str)?, parse_table_format(fmt)?)?
+        } else {
+            Table::open(uri_str).await?
+        };
+        let files_written = tbl.compact(chunk_rows).await?;
+        Ok(json!({
+            "uri": uri_str,
+            "format": tbl.format().to_string(),
+            "target_chunk_rows": chunk_rows,
+            "files_written": files_written,
+        }))
+    }
+
+    async fn rpc_fs_cat(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let parsed = URI::parse(uri_str)?;
+        let mut bytes = parsed.read_decoded_bytes().await?;
+        if let Some(max_b) =
+            opt_usize(params, "max_bytes").or_else(|| opt_usize(params, "maxBytes"))
+        {
+            if bytes.len() > max_b {
+                bytes.truncate(max_b);
+            }
+        }
+        let byte_length = bytes.len();
+        let hash = format!("{:016x}", yggdryl::xxhash::xxh3_64(&bytes));
+        let hint = opt_str(params, "encoding")
+            .map(ToString::to_string)
+            .or_else(|| parsed.media_type().charset);
+        let text = yggdryl::media::decode_bytes_to_utf8_string(bytes, hint.as_deref());
+        Ok(json!({
+            "uri": uri_str,
+            "text": text,
+            "byte_length": byte_length,
+            "media_type": parsed.media_type().to_string(),
+            "xxh3_64": hash,
+        }))
+    }
+
+    async fn rpc_fs_put(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let dst = URI::parse(uri_str)?;
+        let payload: Vec<u8> =
+            if let Some(inp) = opt_str(params, "input_uri").or_else(|| opt_str(params, "inputUri"))
+            {
+                URI::parse(inp)?.read_bytes().await?
+            } else if let Some(c) = opt_str(params, "content") {
+                c.as_bytes().to_vec()
+            } else {
+                Vec::new()
+            };
+        let hash = format!("{:016x}", yggdryl::xxhash::xxh3_64(&payload));
+        dst.write_bytes(&payload).await?;
+        Ok(json!({
+            "uri": uri_str,
+            "bytes_written": payload.len(),
+            "xxh3_64": hash,
+        }))
+    }
+
+    async fn rpc_fs_cp(&self, params: &Value) -> Result<Value> {
+        let src_str = required_str(params, "source")?;
+        let dst_str = required_str(params, "target")?;
+        let recursive = opt_bool(params, "recursive").unwrap_or(false);
+        let src = URI::parse(src_str)?;
+        let dst = URI::parse(dst_str)?;
+        let mut files_copied = 0usize;
+        let mut bytes_copied = 0u64;
+        if recursive && src.is_dir_like() {
+            let mut st = src.ls(true).await?;
+            let base_p = src.effective_target_path();
+            let base_clean = base_p.trim_end_matches('/');
+            while let Some(item) = st.next().await {
+                let leaf = item?;
+                let eff = leaf.effective_target_path();
+                if eff.ends_with('/') {
+                    continue;
+                }
+                let rel = eff
+                    .strip_prefix(&format!("{base_clean}/"))
+                    .unwrap_or_else(|| eff.rsplit('/').next().unwrap_or(&eff));
+                let target_leaf = dst.join(rel)?;
+                let data = leaf.read_bytes().await?;
+                bytes_copied += data.len() as u64;
+                target_leaf.write_bytes(&data).await?;
+                files_copied += 1;
+            }
+        } else {
+            let data = src.read_bytes().await?;
+            bytes_copied = data.len() as u64;
+            dst.write_bytes(&data).await?;
+            files_copied = 1;
+        }
+        Ok(json!({
+            "source": src_str,
+            "target": dst_str,
+            "files_copied": files_copied,
+            "bytes_copied": bytes_copied,
+        }))
+    }
+
+    async fn rpc_fs_mv(&self, params: &Value) -> Result<Value> {
+        let src_str = required_str(params, "source")?;
+        let dst_str = required_str(params, "target")?;
+        let cp = self
+            .rpc_fs_cp(&json!({
+                "source": src_str,
+                "target": dst_str,
+                "recursive": true,
+            }))
+            .await?;
+        let src = URI::parse(src_str)?;
+        let _ = src.delete().await;
+        Ok(json!({
+            "source": src_str,
+            "target": dst_str,
+            "moved": true,
+            "copy": cp,
+        }))
+    }
+
+    async fn rpc_fs_rm(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let u = URI::parse(uri_str)?;
+        let deleted = u.delete().await?;
+        Ok(json!({
+            "uri": uri_str,
+            "deleted": deleted,
+        }))
+    }
+
+    async fn rpc_fs_stat(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let u = URI::parse(uri_str)?;
+        let hdrs = u.headers().await.unwrap_or_default();
+        let bytes_opt = u.read_bytes().await.ok();
+        let exists = bytes_opt.is_some();
+        let byte_length = bytes_opt.as_ref().map(|b| b.len());
+        let xxh3 = bytes_opt
+            .as_ref()
+            .map(|b| format!("{:016x}", yggdryl::xxhash::xxh3_64(b)));
+        let hdr_map: BTreeMap<String, String> = hdrs
+            .to_arrow_metadata_bounded(yggdryl::http::MAX_METADATA_BYTES)
+            .into_iter()
+            .collect();
+        Ok(json!({
+            "uri": uri_str,
+            "exists": exists,
+            "byte_length": byte_length,
+            "media_type": u.media_type().to_string(),
+            "xxh3_64": xxh3,
+            "headers": hdr_map,
+        }))
+    }
+
+    async fn rpc_fs_hash(&self, params: &Value) -> Result<Value> {
+        let uri_str = required_str(params, "uri")?;
+        let seed = params
+            .get("seed")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        let u = URI::parse(uri_str)?;
+        let st = u
+            .read_stream(&yggdryl::uri::StreamBatchConfig::default())
+            .await?;
+        let (h64, h128, total_bytes) = yggdryl::xxhash::hash_byte_stream_xxh3(st, seed).await?;
+        Ok(json!({
+            "uri": uri_str,
+            "seed": seed,
+            "bytes": total_bytes,
+            "xxh3_64": format!("{h64:016x}"),
+            "xxh3_128": format!("{h128:032x}"),
         }))
     }
 
@@ -3295,6 +3551,10 @@ impl DaemonService {
         let bound_uri = opt_str(params, "uri");
 
         let mut write_report = Value::Null;
+        let mut is_dml = false;
+        let mut dml_target_uri: Option<String> = None;
+        let mut dml_rows_affected: u64 = 0;
+
         let batches = if let (None, Some(out_uri)) = (bound_uri, out_opt) {
             let out_tbl = Table::open(out_uri).await?;
             let wopts = build_table_write_options(params, WriteMode::Overwrite)?;
@@ -3318,6 +3578,24 @@ impl DaemonService {
                     ..Default::default()
                 })
                 .await?
+        } else if bound_uri.is_none() && out_opt.is_none() {
+            let outcome = YggdrylDuckDb::global()?.execute_sql_smart(&sql).await?;
+            if outcome.write_report.is_some() || outcome.target_uri.is_some() {
+                is_dml = true;
+                dml_target_uri = outcome.target_uri.clone();
+                dml_rows_affected = outcome
+                    .write_report
+                    .as_ref()
+                    .map(|r| r.rows_written.max(r.rows_inserted + r.rows_updated))
+                    .unwrap_or(0)
+                    + outcome.rows_deleted;
+                write_report = serde_json::to_value(&outcome.write_report)?;
+            }
+            let mut queried = outcome.batches;
+            if let Some(lim) = limit {
+                queried = slice_batches_offset_limit(&queried, 0, Some(lim));
+            }
+            queried
         } else {
             let mut queried = if let Some(u) = bound_uri {
                 Table::open(u).await?.query_sql_batches(&sql).await?
@@ -3364,12 +3642,61 @@ impl DaemonService {
                 .with_max_rows(limit.unwrap_or(50).max(1)),
         );
 
-        Ok(json!({
+        let mut resp = json!({
             "row_count": row_count,
             "columns": columns,
             "rows": rows,
             "rendered_table": rendered_table,
             "write_report": write_report,
+        });
+        if is_dml {
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("dml".to_string(), Value::Bool(true));
+                obj.insert(
+                    "target_uri".to_string(),
+                    dml_target_uri
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                obj.insert(
+                    "rows_affected".to_string(),
+                    Value::from(dml_rows_affected),
+                );
+            }
+        }
+        Ok(resp)
+    }
+
+    fn rpc_sql_duckdb_ext_info(&self) -> Result<Value> {
+        Ok(json!({
+            "extension_name": "yggdryl",
+            "embedded_cli": "Zero-install active inside yggdryl sql, yggdryld, and @yggdryl/wasm",
+            "standalone_install_sql": [
+                "INSTALL yggdryl FROM community;",
+                "LOAD yggdryl;"
+            ],
+            "table_functions": [
+                "yggdryl_scan(uri [, branch := '...'])",
+                "read_table(uri)",
+                "yggdryl_iceberg(uri [, branch := 'main', snapshot_id := ..., as_of_ns := ...])",
+                "yggdryl_ls(uri [, recursive := false])",
+                "yggdryl_glob(uri, pattern)",
+                "yggdryl_arrow(...)"
+            ],
+            "scalar_functions": [
+                "xxh3_64(val [, seed])",
+                "xxh3_128(val [, seed])",
+                "xxh64(val [, seed])",
+                "uuid_v7()",
+                "uuid_event(ts_ns, domain, payload)",
+                "uuid_ts_ns(uuid_str)",
+                "yggdryl_uri_canonical(uri)",
+                "yggdryl_uri_scheme(uri)",
+                "yggdryl_uri_ext(uri)",
+                "yggdryl_media_type(uri)",
+                "yggdryl_variant_get(json_or_variant, path)",
+                "yggdryl_now_ns()"
+            ],
         }))
     }
 
@@ -3868,6 +4195,12 @@ impl DaemonService {
         Ok(serde_json::to_value(rep)?)
     }
 
+    async fn rpc_dram_defragment(&self) -> Result<Value> {
+        let dram = self.resolve_dram_pool().await?;
+        let rep = dram.defragment_and_rebalance().await?;
+        Ok(serde_json::to_value(rep)?)
+    }
+
     // =========================================================================
     // 9. URI & MediaType (`uri.inspect`), Cloud, Config, MCP
     // =========================================================================
@@ -3934,6 +4267,22 @@ impl DaemonService {
         }))
     }
 
+    fn build_aws_context_from_params(
+        &self,
+        params: &Value,
+    ) -> Result<(yggdryl::aws::AwsConfig, Arc<yggdryl::aws::AwsContext>)> {
+        let mut aws_cfg = self.current_config().aws;
+        aws_cfg.enabled = true;
+        if let Some(prof) = opt_str(params, "profile").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.profile = Some(prof.trim().to_string());
+        }
+        if let Some(reg) = opt_str(params, "region").filter(|s| !s.trim().is_empty()) {
+            aws_cfg.region = reg.trim().to_string();
+        }
+        let ctx = Arc::new(yggdryl::aws::AwsContext::new(aws_cfg.clone())?);
+        Ok((aws_cfg, ctx))
+    }
+
     fn rpc_aws_status(&self, params: &Value) -> Result<Value> {
         let mut aws_cfg = self.current_config().aws;
         if aws_cfg.has_credential_source() {
@@ -3955,6 +4304,7 @@ impl DaemonService {
             .map(|c| c.region.clone())
             .filter(|r| !r.trim().is_empty())
             .unwrap_or_else(|| aws_cfg.region.clone());
+        let expiration_ns = resolved_cred.as_ref().and_then(|c| c.expiration_ns);
         let cred_source = resolved_cred.map(|c| c.source);
         Ok(json!({
             "enabled": aws_cfg.enabled || cred_source.is_some(),
@@ -3964,7 +4314,8 @@ impl DaemonService {
             "s3_bucket": aws_cfg.s3_bucket,
             "default_remote_model": aws_cfg.default_remote_model,
             "credential_source": cred_source,
-            "supported_scopes": ["s3", "s3tables", "bedrock", "sagemaker", "sts"],
+            "expiration_ns": expiration_ns,
+            "supported_scopes": ["s3", "s3tables", "iam", "sso", "bedrock", "sagemaker", "sts"],
             "cache_stats": ctx.stats(),
         }))
     }
@@ -4005,15 +4356,7 @@ impl DaemonService {
     }
 
     async fn rpc_aws_s3tables(&self, params: &Value) -> Result<Value> {
-        let mut aws_cfg = self.current_config().aws;
-        aws_cfg.enabled = true;
-        if let Some(prof) = opt_str(params, "profile").filter(|s| !s.trim().is_empty()) {
-            aws_cfg.profile = Some(prof.trim().to_string());
-        }
-        if let Some(reg) = opt_str(params, "region").filter(|s| !s.trim().is_empty()) {
-            aws_cfg.region = reg.trim().to_string();
-        }
-        let ctx = Arc::new(yggdryl::aws::AwsContext::new(aws_cfg)?);
+        let (_aws_cfg, ctx) = self.build_aws_context_from_params(params)?;
         let client = yggdryl::aws::S3TablesClient::new(ctx);
         let action = opt_str(params, "action")
             .unwrap_or("list-buckets")
@@ -4045,6 +4388,756 @@ impl DaemonService {
             }
             other => Err(Error::Config(format!(
                 "unknown aws.s3tables action '{other}' (expected list-buckets|create-bucket|list-namespaces|list-tables)"
+            ))),
+        }
+    }
+
+    async fn rpc_aws_iam(&self, params: &Value) -> Result<Value> {
+        let (_aws_cfg, ctx) = self.build_aws_context_from_params(params)?;
+        let client = yggdryl::aws::IamClient::new(Arc::clone(&ctx));
+        let action = opt_str(params, "action")
+            .unwrap_or("whoami")
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "whoami" => {
+                let caller = yggdryl::aws::sts_get_caller_identity(&ctx).await?;
+                let (target_type, principal_name) = parse_iam_principal_from_arn(&caller.arn);
+                let iam_user = if target_type == "user" {
+                    client.get_current_user().await.ok()
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "arn": caller.arn,
+                    "account_id": caller.account_id,
+                    "user_id": caller.user_id,
+                    "target_type": target_type,
+                    "principal_name": principal_name,
+                    "iam_user": iam_user,
+                }))
+            }
+            "list-users" | "list_users" => {
+                let users = client.list_users(opt_str(params, "path_prefix")).await?;
+                Ok(json!({ "users": users }))
+            }
+            "create-user" | "create_user" => {
+                let name = required_str(params, "user_name")?;
+                let user = client.create_user(name, opt_str(params, "path")).await?;
+                Ok(serde_json::to_value(user)?)
+            }
+            "get-user" | "get_user" => {
+                let user = if let Some(name) =
+                    opt_str(params, "user_name").filter(|s| !s.trim().is_empty())
+                {
+                    client.get_user(name).await?
+                } else {
+                    client.get_current_user().await?
+                };
+                Ok(serde_json::to_value(user)?)
+            }
+            "update-user" | "update_user" => {
+                let name = required_str(params, "user_name")?;
+                client
+                    .update_user(
+                        name,
+                        opt_str(params, "new_user_name"),
+                        opt_str(params, "new_path"),
+                    )
+                    .await?;
+                Ok(json!({
+                    "updated": true,
+                    "user_name": name,
+                    "new_user_name": opt_str(params, "new_user_name"),
+                }))
+            }
+            "delete-user" | "delete_user" => {
+                let name = required_str(params, "user_name")?;
+                client.delete_user(name).await?;
+                Ok(json!({ "deleted": true, "user_name": name }))
+            }
+            "list-roles" | "list_roles" => {
+                let roles = client.list_roles(opt_str(params, "path_prefix")).await?;
+                Ok(json!({ "roles": roles }))
+            }
+            "create-role" | "create_role" => {
+                let name = required_str(params, "role_name")?;
+                let trust = required_str(params, "assume_role_policy")?;
+                let role = client
+                    .create_role(
+                        name,
+                        trust,
+                        opt_str(params, "description"),
+                        opt_str(params, "path"),
+                    )
+                    .await?;
+                Ok(serde_json::to_value(role)?)
+            }
+            "get-role" | "get_role" => {
+                let name = required_str(params, "role_name")?;
+                let role = client.get_role(name).await?;
+                Ok(serde_json::to_value(role)?)
+            }
+            "update-role" | "update_role" => {
+                let name = required_str(params, "role_name")?;
+                if let Some(trust) =
+                    opt_str(params, "assume_role_policy").filter(|s| !s.trim().is_empty())
+                {
+                    client.update_assume_role_policy(name, trust).await?;
+                }
+                if params.get("description").is_some()
+                    || params.get("max_session_duration_secs").is_some()
+                {
+                    client
+                        .update_role(
+                            name,
+                            opt_str(params, "description"),
+                            opt_u64(params, "max_session_duration_secs"),
+                        )
+                        .await?;
+                }
+                Ok(json!({ "updated": true, "role_name": name }))
+            }
+            "delete-role" | "delete_role" => {
+                let name = required_str(params, "role_name")?;
+                client.delete_role(name).await?;
+                Ok(json!({ "deleted": true, "role_name": name }))
+            }
+            "list-policies" | "list_policies" => {
+                let mut policies = Vec::new();
+                if let Some(role_name) =
+                    opt_str(params, "role_name").filter(|s| !s.trim().is_empty())
+                {
+                    for p in client.list_role_policies(role_name).await? {
+                        policies.push(json!({
+                            "policy_name": p,
+                            "kind": "inline",
+                            "scope": format!("role:{role_name}"),
+                        }));
+                    }
+                    for ap in client.list_attached_role_policies(role_name).await? {
+                        policies.push(json!({
+                            "policy_name": ap.policy_name,
+                            "kind": "managed",
+                            "arn": ap.policy_arn,
+                        }));
+                    }
+                } else {
+                    let user_name = match opt_str(params, "user_name")
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(u) => u.to_string(),
+                        None => {
+                            let caller = yggdryl::aws::sts_get_caller_identity(&ctx).await?;
+                            let (_, pname) = parse_iam_principal_from_arn(&caller.arn);
+                            pname
+                        }
+                    };
+                    for p in client.list_user_policies(&user_name).await? {
+                        policies.push(json!({
+                            "policy_name": p,
+                            "kind": "inline",
+                            "scope": format!("user:{user_name}"),
+                        }));
+                    }
+                    for ap in client.list_attached_user_policies(&user_name).await? {
+                        policies.push(json!({
+                            "policy_name": ap.policy_name,
+                            "kind": "managed",
+                            "arn": ap.policy_arn,
+                        }));
+                    }
+                }
+                Ok(json!({ "policies": policies }))
+            }
+            "get-policy" | "get_policy" => {
+                if let Some(arn) = opt_str(params, "policy_arn").filter(|s| !s.trim().is_empty()) {
+                    let pol = client.get_policy(arn).await?;
+                    Ok(serde_json::to_value(pol)?)
+                } else if let Some(r_name) =
+                    opt_str(params, "role_name").filter(|s| !s.trim().is_empty())
+                {
+                    let p_name = required_str(params, "policy_name")?;
+                    let doc = client.get_role_policy(r_name, p_name).await?;
+                    Ok(json!({
+                        "role_name": r_name,
+                        "policy_name": p_name,
+                        "policy_document": doc,
+                    }))
+                } else {
+                    let u_name = match opt_str(params, "user_name")
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(u) => u.to_string(),
+                        None => {
+                            let caller = yggdryl::aws::sts_get_caller_identity(&ctx).await?;
+                            parse_iam_principal_from_arn(&caller.arn).1
+                        }
+                    };
+                    let p_name = required_str(params, "policy_name")?;
+                    let doc = client.get_user_policy(&u_name, p_name).await?;
+                    Ok(json!({
+                        "user_name": u_name,
+                        "policy_name": p_name,
+                        "policy_document": doc,
+                    }))
+                }
+            }
+            "put-policy" | "put_policy" => {
+                if let Some(r_name) = opt_str(params, "role_name").filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(arn) =
+                        opt_str(params, "policy_arn").filter(|s| !s.trim().is_empty())
+                    {
+                        client.attach_role_policy(r_name, arn).await?;
+                        Ok(json!({ "attached": true, "role_name": r_name, "policy_arn": arn }))
+                    } else {
+                        let p_name = required_str(params, "policy_name")?;
+                        let doc = required_str(params, "policy_document")?;
+                        client.put_role_policy(r_name, p_name, doc).await?;
+                        Ok(json!({ "updated": true, "role_name": r_name, "policy_name": p_name }))
+                    }
+                } else if let Some(u_name) =
+                    opt_str(params, "user_name").filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(arn) =
+                        opt_str(params, "policy_arn").filter(|s| !s.trim().is_empty())
+                    {
+                        client.attach_user_policy(u_name, arn).await?;
+                        Ok(json!({ "attached": true, "user_name": u_name, "policy_arn": arn }))
+                    } else {
+                        let p_name = required_str(params, "policy_name")?;
+                        let doc = required_str(params, "policy_document")?;
+                        client.put_user_policy(u_name, p_name, doc).await?;
+                        Ok(json!({ "updated": true, "user_name": u_name, "policy_name": p_name }))
+                    }
+                } else {
+                    let p_name = required_str(params, "policy_name")?;
+                    let doc = required_str(params, "policy_document")?;
+                    let created = client
+                        .create_policy(p_name, doc, opt_str(params, "description"))
+                        .await?;
+                    Ok(serde_json::to_value(created)?)
+                }
+            }
+            "delete-policy" | "delete_policy" => {
+                if let Some(r_name) = opt_str(params, "role_name").filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(arn) =
+                        opt_str(params, "policy_arn").filter(|s| !s.trim().is_empty())
+                    {
+                        client.detach_role_policy(r_name, arn).await?;
+                        Ok(json!({ "detached": true, "role_name": r_name, "policy_arn": arn }))
+                    } else {
+                        let p_name = required_str(params, "policy_name")?;
+                        client.delete_role_policy(r_name, p_name).await?;
+                        Ok(json!({ "deleted": true, "role_name": r_name, "policy_name": p_name }))
+                    }
+                } else if let Some(u_name) =
+                    opt_str(params, "user_name").filter(|s| !s.trim().is_empty())
+                {
+                    if let Some(arn) =
+                        opt_str(params, "policy_arn").filter(|s| !s.trim().is_empty())
+                    {
+                        client.detach_user_policy(u_name, arn).await?;
+                        Ok(json!({ "detached": true, "user_name": u_name, "policy_arn": arn }))
+                    } else {
+                        let p_name = required_str(params, "policy_name")?;
+                        client.delete_user_policy(u_name, p_name).await?;
+                        Ok(json!({ "deleted": true, "user_name": u_name, "policy_name": p_name }))
+                    }
+                } else {
+                    let arn = required_str(params, "policy_arn")?;
+                    client.delete_policy(arn).await?;
+                    Ok(json!({ "deleted": true, "policy_arn": arn }))
+                }
+            }
+            "ensure-permissions" | "ensure_permissions" => {
+                let caller = yggdryl::aws::sts_get_caller_identity(&ctx).await?;
+                let (inferred_type, inferred_principal) =
+                    parse_iam_principal_from_arn(&caller.arn);
+                let target_type = opt_str(params, "target_type")
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| {
+                        if opt_str(params, "role_name").is_some() {
+                            "role".to_string()
+                        } else if opt_str(params, "user_name").is_some() {
+                            "user".to_string()
+                        } else {
+                            inferred_type
+                        }
+                    });
+                let apply = opt_bool(params, "apply").unwrap_or(false);
+                let extra_buckets = opt_string_vec(params, "extra_buckets").unwrap_or_default();
+
+                if target_type == "role" {
+                    let role_name = opt_str(params, "role_name")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(inferred_principal);
+                    let policy_name = opt_str(params, "policy_name")
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(yggdryl::aws::DEFAULT_YGGDRYL_INLINE_POLICY_NAME);
+                    let existing_doc = client.get_role_policy(&role_name, policy_name).await.ok();
+                    let desired = yggdryl::aws::build_yggdryl_least_privilege_policy(
+                        &caller.account_id,
+                        &extra_buckets,
+                        true,
+                        true,
+                    );
+                    let (merged, added_actions, preserved_denies) =
+                        yggdryl::aws::merge_yggdryl_policy_non_destructive(
+                            existing_doc.as_ref(),
+                            &desired,
+                        );
+                    if apply {
+                        let serialized = serde_json::to_string_pretty(&merged)?;
+                        client
+                            .put_role_policy(&role_name, policy_name, &serialized)
+                            .await?;
+                    }
+                    Ok(json!({
+                        "target_type": "role",
+                        "principal": role_name,
+                        "role_name": role_name,
+                        "policy_name": policy_name,
+                        "account_id": caller.account_id,
+                        "applied": apply,
+                        "up_to_date": added_actions.is_empty(),
+                        "needs_apply": !added_actions.is_empty(),
+                        "added_actions": added_actions,
+                        "missing_actions": added_actions,
+                        "preserved_deny_statement_count": preserved_denies,
+                        "proposed_policy": merged,
+                        "policy_document": merged,
+                    }))
+                } else {
+                    let user_name = opt_str(params, "user_name")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string)
+                        .unwrap_or(inferred_principal);
+                    let policy_name = match opt_str(params, "policy_name")
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(p) => p.to_string(),
+                        None => {
+                            let existing_names =
+                                client.list_user_policies(&user_name).await.unwrap_or_default();
+                            if existing_names.iter().any(|n| n == "yggdryl-dev-scope") {
+                                "yggdryl-dev-scope".to_string()
+                            } else {
+                                yggdryl::aws::DEFAULT_YGGDRYL_INLINE_POLICY_NAME.to_string()
+                            }
+                        }
+                    };
+                    let rep = client
+                        .preview_or_apply_yggdryl_user_permissions(
+                            &user_name,
+                            &policy_name,
+                            &caller.account_id,
+                            &extra_buckets,
+                            apply,
+                        )
+                        .await?;
+                    let up_to_date = rep.added_actions.is_empty();
+                    Ok(json!({
+                        "target_type": "user",
+                        "principal": rep.user_name,
+                        "user_name": rep.user_name,
+                        "policy_name": rep.policy_name,
+                        "account_id": rep.account_id,
+                        "applied": rep.applied,
+                        "up_to_date": up_to_date,
+                        "needs_apply": !up_to_date,
+                        "had_existing_policy": rep.had_existing_policy,
+                        "preserved_deny_statement_count": rep.preserved_deny_statement_count,
+                        "added_actions": rep.added_actions,
+                        "missing_actions": rep.added_actions,
+                        "proposed_policy": rep.merged_policy,
+                        "policy_document": rep.merged_policy,
+                    }))
+                }
+            }
+            other => Err(Error::Config(format!(
+                "unknown aws.iam action '{other}' (expected whoami|list-users|create-user|get-user|update-user|delete-user|list-roles|create-role|get-role|update-role|delete-role|list-policies|get-policy|put-policy|delete-policy|ensure-permissions)"
+            ))),
+        }
+    }
+
+    async fn rpc_aws_sso(&self, params: &Value) -> Result<Value> {
+        let (aws_cfg, ctx) = self.build_aws_context_from_params(params)?;
+        let prof_name = aws_cfg.effective_profile().to_string();
+        let prof_settings = yggdryl::aws::load_aws_profile_settings(
+            &prof_name,
+            aws_cfg.resolved_credentials_file().as_deref(),
+            aws_cfg.resolved_config_file().as_deref(),
+        );
+        let start_url = opt_str(params, "start_url")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| aws_cfg.sso_start_url.clone())
+            .or_else(|| prof_settings.as_ref().and_then(|p| p.sso_start_url.clone()));
+        let sso_region = opt_str(params, "sso_region")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| aws_cfg.sso_region.clone())
+            .or_else(|| prof_settings.as_ref().and_then(|p| p.sso_region.clone()))
+            .unwrap_or_else(|| aws_cfg.region.clone());
+        let sso_session = opt_str(params, "sso_session")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| aws_cfg.sso_session.clone())
+            .or_else(|| prof_settings.as_ref().and_then(|p| p.sso_session.clone()));
+        let account_id = opt_str(params, "account_id")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| aws_cfg.sso_account_id.clone())
+            .or_else(|| prof_settings.as_ref().and_then(|p| p.sso_account_id.clone()));
+        let role_name = opt_str(params, "role_name")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string)
+            .or_else(|| aws_cfg.sso_role_name.clone())
+            .or_else(|| prof_settings.as_ref().and_then(|p| p.sso_role_name.clone()));
+
+        let action = opt_str(params, "action")
+            .unwrap_or("status")
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "status" => {
+                let tok_opt = yggdryl::aws::find_fresh_sso_cached_token_sync(
+                    &aws_cfg,
+                    start_url.as_deref(),
+                    sso_session.as_deref(),
+                );
+                Ok(json!({
+                    "authenticated": tok_opt.is_some(),
+                    "profile": prof_name,
+                    "start_url": tok_opt.as_ref().map(|t| t.start_url.clone()).or(start_url),
+                    "sso_region": tok_opt.as_ref().map(|t| t.region.clone()).unwrap_or(sso_region),
+                    "sso_session": sso_session,
+                    "account_id": account_id,
+                    "role_name": role_name,
+                    "expiration_ns": tok_opt.as_ref().and_then(|t| t.expiration_ns()),
+                    "expires_at": tok_opt.as_ref().map(|t| t.expires_at.clone()),
+                }))
+            }
+            "login" => {
+                let s_url = start_url.ok_or_else(|| {
+                    Error::Config(
+                        "AWS SSO login requires 'start_url' (or sso_start_url in ~/.aws/config)"
+                            .to_string(),
+                    )
+                })?;
+                let open_browser = opt_bool(params, "open_browser").unwrap_or(true);
+                let use_device = opt_bool(params, "device_code").unwrap_or(false);
+
+                if use_device {
+                    let dev =
+                        yggdryl::aws::sso_start_device_authorization(&aws_cfg, &s_url, &sso_region)
+                            .await?;
+                    let auth_url = dev
+                        .verification_uri_complete
+                        .clone()
+                        .unwrap_or_else(|| dev.verification_uri.clone());
+                    let browser_opened = if open_browser {
+                        try_open_system_browser(&auth_url)
+                    } else {
+                        false
+                    };
+                    let tok = yggdryl::aws::sso_poll_device_token(
+                        &aws_cfg,
+                        &dev,
+                        sso_session.as_deref(),
+                        std::time::Duration::from_secs(180),
+                    )
+                    .await?;
+                    Ok(json!({
+                        "authenticated": true,
+                        "flow": "device_code",
+                        "authorize_url": auth_url,
+                        "user_code": dev.user_code,
+                        "browser_opened": browser_opened,
+                        "start_url": tok.start_url,
+                        "sso_region": tok.region,
+                        "expiration_ns": tok.expiration_ns(),
+                    }))
+                } else {
+                    let flow = yggdryl::aws::SsoPkceLoginFlow::start(
+                        &aws_cfg,
+                        &s_url,
+                        &sso_region,
+                        sso_session.as_deref(),
+                    )
+                    .await?;
+                    let auth_url = flow.authorize_url().to_string();
+                    let redirect_uri = flow.redirect_uri().to_string();
+                    let browser_opened = if open_browser {
+                        try_open_system_browser(&auth_url)
+                    } else {
+                        false
+                    };
+                    let tok = flow
+                        .wait_for_callback_and_exchange(std::time::Duration::from_secs(180))
+                        .await?;
+                    Ok(json!({
+                        "authenticated": true,
+                        "flow": "pkce_loopback",
+                        "authorize_url": auth_url,
+                        "redirect_uri": redirect_uri,
+                        "browser_opened": browser_opened,
+                        "start_url": tok.start_url,
+                        "sso_region": tok.region,
+                        "expiration_ns": tok.expiration_ns(),
+                    }))
+                }
+            }
+            "accounts" => {
+                let tok = yggdryl::aws::load_or_refresh_sso_token(
+                    &aws_cfg,
+                    start_url.as_deref(),
+                    &sso_region,
+                    sso_session.as_deref(),
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::Config(
+                        "no active AWS SSO token found — run 'yggdryl aws sso login' first"
+                            .to_string(),
+                    )
+                })?;
+                let eff_reg = if !tok.region.trim().is_empty() {
+                    &tok.region
+                } else {
+                    &sso_region
+                };
+                let accounts = yggdryl::aws::sso_list_accounts_with_config(
+                    &aws_cfg,
+                    eff_reg,
+                    &tok.access_token,
+                )
+                .await?;
+                Ok(json!({ "accounts": accounts }))
+            }
+            "roles" => {
+                let acct = account_id.ok_or_else(|| {
+                    Error::Config(
+                        "aws.sso 'roles' requires 'account_id' (or sso_account_id in profile)"
+                            .to_string(),
+                    )
+                })?;
+                let tok = yggdryl::aws::load_or_refresh_sso_token(
+                    &aws_cfg,
+                    start_url.as_deref(),
+                    &sso_region,
+                    sso_session.as_deref(),
+                )
+                .await?
+                .ok_or_else(|| {
+                    Error::Config(
+                        "no active AWS SSO token found — run 'yggdryl aws sso login' first"
+                            .to_string(),
+                    )
+                })?;
+                let eff_reg = if !tok.region.trim().is_empty() {
+                    &tok.region
+                } else {
+                    &sso_region
+                };
+                let roles = yggdryl::aws::sso_list_account_roles_with_config(
+                    &aws_cfg,
+                    eff_reg,
+                    &tok.access_token,
+                    &acct,
+                )
+                .await?;
+                Ok(json!({ "account_id": acct, "roles": roles }))
+            }
+            "assume-role" | "assume_role" => {
+                let target_role_arn = required_str(params, "role_arn")?;
+                let base_creds = ctx.resolve_credentials().await?.ok_or_else(|| {
+                    Error::Config(
+                        "no base AWS credentials available to call STS AssumeRole".to_string(),
+                    )
+                })?;
+                let assumed = yggdryl::aws::sts_assume_role(
+                    &aws_cfg,
+                    &base_creds,
+                    target_role_arn,
+                    opt_str(params, "role_session_name"),
+                    opt_str(params, "external_id"),
+                    opt_u64(params, "duration_secs").map(|d| d as u32),
+                )
+                .await?;
+                if let Ok(mut guard) = self.config.write() {
+                    guard.aws.enabled = true;
+                    guard.aws.role_arn = Some(target_role_arn.to_string());
+                    configure_global_aws(guard.aws.clone());
+                }
+                Ok(json!({
+                    "assumed": true,
+                    "role_arn": target_role_arn,
+                    "region": assumed.region,
+                    "expiration_ns": assumed.expiration_ns,
+                    "cached_until_ns": assumed.cached_until_ns,
+                    "credential_source": assumed.source,
+                }))
+            }
+            other => Err(Error::Config(format!(
+                "unknown aws.sso action '{other}' (expected status|login|accounts|roles|assume-role)"
+            ))),
+        }
+    }
+
+    async fn rpc_aws_bedrock(&self, params: &Value) -> Result<Value> {
+        let (aws_cfg, ctx) = self.build_aws_context_from_params(params)?;
+        let action = opt_str(params, "action")
+            .unwrap_or("models")
+            .to_ascii_lowercase();
+
+        match action.as_str() {
+            "models" => {
+                let primary = yggdryl::aws::BedrockClient::new(Arc::clone(&ctx));
+                let primary_reg = primary.effective_region();
+                let (used_region, models) = match primary.list_foundation_models().await {
+                    Ok(m) => (primary_reg, m),
+                    Err(e) => {
+                        let fb = yggdryl::aws::fallback_bedrock_region_for(&primary_reg);
+                        if fb != primary_reg && aws_cfg.endpoint_for(&yggdryl::aws::AwsService::Bedrock).is_none() {
+                            let fb_client =
+                                yggdryl::aws::BedrockClient::new(Arc::clone(&ctx)).with_region(fb);
+                            (fb.to_string(), fb_client.list_foundation_models().await?)
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(json!({
+                    "region": used_region,
+                    "count": models.len(),
+                    "models": models,
+                }))
+            }
+            "profiles" => {
+                let primary = yggdryl::aws::BedrockClient::new(Arc::clone(&ctx));
+                let primary_reg = primary.effective_region();
+                let (used_region, profiles) = match primary.list_inference_profiles().await {
+                    Ok(p) => (primary_reg, p),
+                    Err(e) => {
+                        let fb = yggdryl::aws::fallback_bedrock_region_for(&primary_reg);
+                        if fb != primary_reg && aws_cfg.endpoint_for(&yggdryl::aws::AwsService::Bedrock).is_none() {
+                            let fb_client =
+                                yggdryl::aws::BedrockClient::new(Arc::clone(&ctx)).with_region(fb);
+                            (fb.to_string(), fb_client.list_inference_profiles().await?)
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                };
+                Ok(json!({
+                    "region": used_region,
+                    "count": profiles.len(),
+                    "profiles": profiles,
+                }))
+            }
+            "sagemaker-endpoints" | "sagemaker_endpoints" | "endpoints" => {
+                let client = yggdryl::aws::BedrockClient::new(Arc::clone(&ctx));
+                let endpoints = client.list_sagemaker_endpoints().await?;
+                Ok(json!({
+                    "region": client.effective_region(),
+                    "count": endpoints.len(),
+                    "endpoints": endpoints,
+                }))
+            }
+            "test" => {
+                let discovered = yggdryl::aws::discover_aws_llm_models(&ctx)
+                    .await
+                    .unwrap_or_default();
+                let requested_id = opt_str(params, "model_id")
+                    .or_else(|| opt_str(params, "model"))
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim_start_matches("bedrock:").to_string());
+                let spec = if let Some(ref req_id) = requested_id {
+                    discovered
+                        .iter()
+                        .find(|s| {
+                            s.id == *req_id
+                                || s.id.trim_start_matches("bedrock:") == req_id
+                                || matches!(&s.location, ModelLocation::AwsBedrock { model_id, .. } if model_id == req_id)
+                        })
+                        .cloned()
+                        .unwrap_or_else(|| ModelSpec {
+                            id: format!("bedrock:{req_id}"),
+                            display_name: req_id.clone(),
+                            family: infer_family_from_name(req_id),
+                            precision: ModelPrecision::CloudManaged,
+                            params_millions: 1_000,
+                            location: ModelLocation::AwsBedrock {
+                                model_id: req_id.clone(),
+                            },
+                            cloud_fallback_id: None,
+                            capabilities: ModelCapabilities {
+                                chat: true,
+                                streaming: true,
+                                tool_calling: true,
+                                context_length: 128_000,
+                            },
+                        })
+                } else if let Some(cheapest) =
+                    yggdryl::aws::pick_cheapest_bedrock_model(&discovered)
+                {
+                    cheapest.clone()
+                } else {
+                    let fallback_id = "eu.amazon.nova-micro-v1:0".to_string();
+                    ModelSpec {
+                        id: format!("bedrock:{fallback_id}"),
+                        display_name: "Amazon Nova Micro (EU Cross-Region)".to_string(),
+                        family: ModelFamily::AmazonNova,
+                        precision: ModelPrecision::CloudManaged,
+                        params_millions: 1_000,
+                        location: ModelLocation::AwsBedrock {
+                            model_id: fallback_id,
+                        },
+                        cloud_fallback_id: None,
+                        capabilities: ModelCapabilities {
+                            chat: true,
+                            streaming: true,
+                            tool_calling: true,
+                            context_length: 128_000,
+                        },
+                    }
+                };
+
+                let prompt = opt_str(params, "prompt")
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Reply with a single word: READY");
+                let max_tokens = opt_usize(params, "max_tokens").unwrap_or(24).max(1);
+                let gcfg = GenerationConfig {
+                    max_tokens,
+                    temperature: 0.0,
+                    ..Default::default()
+                };
+                let req = GenerationRequest::new(vec![ChatMessage::user(prompt)])
+                    .with_config(gcfg.sanitized());
+
+                let engine = yggdryl::aws::AwsEngine::new(aws_cfg)?;
+                let t0 = monotonic_now_ns();
+                let resp = engine.generate(&spec, &req, None).await?;
+                let elapsed_ms = ((monotonic_now_ns().saturating_sub(t0)) as f64) / 1_000_000.0;
+
+                Ok(json!({
+                    "model_id": resp.model_id,
+                    "spec_id": spec.id,
+                    "output": resp.content,
+                    "latency_ms": elapsed_ms,
+                    "input_tokens": resp.usage.prompt_tokens,
+                    "output_tokens": resp.usage.completion_tokens,
+                    "total_tokens": resp.usage.total_tokens,
+                }))
+            }
+            other => Err(Error::Config(format!(
+                "unknown aws.bedrock action '{other}' (expected models|profiles|sagemaker-endpoints|test)"
             ))),
         }
     }
@@ -4457,6 +5550,55 @@ fn infer_params_millions_from_repo_name(name: &str) -> u64 {
     7_000
 }
 
+fn parse_iam_principal_from_arn(arn: &str) -> (String, String) {
+    if let Some((_, tail)) = arn.split_once(":user/") {
+        let user_name = tail.rsplit('/').next().unwrap_or(tail).to_string();
+        return ("user".to_string(), user_name);
+    }
+    if let Some((_, tail)) = arn.split_once(":assumed-role/") {
+        let role_name = tail.split('/').next().unwrap_or(tail).to_string();
+        return ("role".to_string(), role_name);
+    }
+    if let Some((_, tail)) = arn.split_once(":role/") {
+        let role_name = tail.rsplit('/').next().unwrap_or(tail).to_string();
+        return ("role".to_string(), role_name);
+    }
+    ("user".to_string(), arn.to_string())
+}
+
+fn try_open_system_browser(url: &str) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    }
+}
+
 fn parse_table_format(raw: &str) -> Result<TableFormat> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "parquet" | "pq" => Ok(TableFormat::Parquet),
@@ -4468,6 +5610,7 @@ fn parse_table_format(raw: &str) -> Result<TableFormat> {
         "tsv" => Ok(TableFormat::Tsv),
         "json" => Ok(TableFormat::Json),
         "jsonl" | "ndjson" | "jsonlines" => Ok(TableFormat::JsonLines),
+        "excel" | "xlsx" | "xlsm" => Ok(TableFormat::Excel),
         other => Err(Error::Config(format!("unsupported table format '{other}'"))),
     }
 }
@@ -4605,6 +5748,10 @@ fn build_table_write_options(params: &Value, default_mode: WriteMode) -> Result<
     };
     wopts.format.compression = parse_table_compression(opt_str(params, "compression"));
     wopts.format.iceberg_branch = opt_str(params, "branch").map(ToString::to_string);
+    wopts.format.excel_sheet = opt_str(params, "sheet")
+        .or_else(|| opt_str(params, "target_sheet"))
+        .or_else(|| opt_str(params, "targetSheet"))
+        .map(ToString::to_string);
     Ok(wopts)
 }
 

@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import {
   WasmExecutionError,
@@ -13,6 +14,7 @@ import {
   trySchemaTableViaWasm,
   tryStatsTableViaWasm,
   tryWriteTableViaWasm,
+  type YggdrylWasmCore,
 } from "@yggdryl/wasm";
 import { isRecord, pickStr } from "../lib/normalize.js";
 import { resolveYggdrylCacheDir } from "./daemon-manager.js";
@@ -43,6 +45,52 @@ function hasPersistentDaemonOverrides(env: NodeJS.ProcessEnv): boolean {
     existsSync(path.join(cacheDir, "model_folders.json")) ||
     existsSync(path.join(cacheDir, "config.toml"))
   );
+}
+
+/**
+ * Checks whether `models.list` should route to `yggdryl-daemon` so live discovered
+ * AWS Bedrock & SageMaker models are included alongside local 3-tier models.
+ */
+export function shouldRouteModelsListToDaemon(
+  params: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const provider = (pickStr(params, "provider") ?? "").trim().toLowerCase();
+  if (provider === "local") {
+    return false;
+  }
+  if (provider === "aws" || provider === "bedrock" || provider === "sagemaker") {
+    return true;
+  }
+  if (
+    env["AWS_ACCESS_KEY_ID"]?.trim() ||
+    env["AWS_PROFILE"]?.trim() ||
+    env["AWS_WEB_IDENTITY_TOKEN_FILE"]?.trim() ||
+    env["AWS_CONTAINER_CREDENTIALS_RELATIVE_URI"]?.trim()
+  ) {
+    return true;
+  }
+  const home = env["HOME"]?.trim() || env["USERPROFILE"]?.trim() || os.homedir();
+  const credsFile =
+    env["AWS_SHARED_CREDENTIALS_FILE"]?.trim() || path.join(home, ".aws", "credentials");
+  const cfgFile = env["AWS_CONFIG_FILE"]?.trim() || path.join(home, ".aws", "config");
+  return existsSync(credsFile) || existsSync(cfgFile);
+}
+
+function rpcWasmWithDataFallback<T>(
+  wasm: YggdrylWasmCore,
+  method: string,
+  fallbackMethod: string,
+  params: Record<string, unknown>,
+): T {
+  try {
+    return wasm.rpc<T>(method, params);
+  } catch (err) {
+    if (err instanceof WasmExecutionError && err.message.toLowerCase().includes("unknown")) {
+      return wasm.rpc<T>(fallbackMethod, params);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -119,47 +167,85 @@ export async function tryDispatchRpcViaWasm<T = unknown>(
       return { handled: false };
     }
 
-    // 2. Zero-copy single-file & mem:// Data I/O + Compression interop
+    // 2. Zero-copy single-file & mem:// Table I/O, Filesystem & Compression interop
     switch (trimmed) {
-      case "data.read": {
-        const res = await tryReadTableViaWasm(wasm, params, cwd);
-        if (res !== null) return { handled: true, result: res as T };
+      case "data.read":
+      case "table.read": {
+        if (!params["sheet"]) {
+          const res = await tryReadTableViaWasm(wasm, params, cwd);
+          if (res !== null) return { handled: true, result: res as T };
+        }
         break;
       }
-      case "data.write": {
-        const res = await tryWriteTableViaWasm(wasm, params, cwd);
-        if (res !== null) return { handled: true, result: res as T };
+      case "data.write":
+      case "table.write": {
+        if (!params["sheet"]) {
+          const res = await tryWriteTableViaWasm(wasm, params, cwd);
+          if (res !== null) return { handled: true, result: res as T };
+        }
         break;
       }
-      case "data.convert": {
-        const res = await tryConvertTableViaWasm(wasm, params, cwd);
-        if (res !== null) return { handled: true, result: res as T };
+      case "data.convert":
+      case "table.convert": {
+        if (!params["sheet"] && !params["source_sheet"] && !params["target_sheet"]) {
+          const res = await tryConvertTableViaWasm(wasm, params, cwd);
+          if (res !== null) return { handled: true, result: res as T };
+        }
         break;
       }
-      case "data.schema": {
-        const res = await trySchemaTableViaWasm(wasm, params, cwd);
-        if (res !== null) return { handled: true, result: res as T };
+      case "data.schema":
+      case "table.schema": {
+        if (!params["sheet"]) {
+          const res = await trySchemaTableViaWasm(wasm, params, cwd);
+          if (res !== null) return { handled: true, result: res as T };
+        }
         break;
       }
-      case "data.stats": {
-        const res = await tryStatsTableViaWasm(wasm, params, cwd);
-        if (res !== null) return { handled: true, result: res as T };
+      case "data.stats":
+      case "table.stats": {
+        if (!params["sheet"]) {
+          const res = await tryStatsTableViaWasm(wasm, params, cwd);
+          if (res !== null) return { handled: true, result: res as T };
+        }
         break;
       }
-      case "data.compress": {
+      case "data.compress":
+      case "fs.compress": {
         const res = await tryCompressViaWasm(wasm, params, cwd);
         if (res !== null) return { handled: true, result: res as T };
         break;
       }
-      case "data.decompress": {
+      case "data.decompress":
+      case "fs.decompress": {
         const res = await tryDecompressViaWasm(wasm, params, cwd);
         if (res !== null) return { handled: true, result: res as T };
         break;
       }
       case "data.ls":
+      case "fs.ls":
       case "data.glob":
-      case "data.zip": {
-        const u = pickStr(params, "uri", "archive_uri", "archive") ?? "";
+      case "fs.glob":
+      case "data.zip":
+      case "fs.zip": {
+        const u = pickStr(params, "uri", "pattern", "archive_uri", "archive") ?? "";
+        if (u.toLowerCase().startsWith("mem://")) {
+          const sub = trimmed.split(".")[1]!;
+          return {
+            handled: true,
+            result: rpcWasmWithDataFallback<T>(wasm, trimmed, `data.${sub}`, params),
+          };
+        }
+        break;
+      }
+      case "fs.cat":
+      case "fs.put":
+      case "fs.cp":
+      case "fs.mv":
+      case "fs.rm":
+      case "fs.stat":
+      case "fs.hash":
+      case "table.compact": {
+        const u = pickStr(params, "uri", "source") ?? "";
         if (u.toLowerCase().startsWith("mem://")) {
           return { handled: true, result: wasm.rpc<T>(trimmed, params) };
         }
@@ -191,8 +277,17 @@ export async function tryDispatchRpcViaWasm<T = unknown>(
     }
 
     // 5. Hardware topology, placement, model catalog & ledger when no persistent overrides file exists
-    // (or when forced fallback because yggdryl-daemon binary is not installed)
+    // (or when forced fallback because yggdryl-daemon binary is not installed).
+    // Route `models.list` to daemon whenever AWS provider or AWS credentials are present!
     if (STATELESS_CATALOG_WASM_METHODS.has(trimmed)) {
+      if (
+        trimmed === "models.list" &&
+        !ctx.forceFallback &&
+        shouldRouteModelsListToDaemon(params, ctx.env)
+      ) {
+        return { handled: false };
+      }
+
       if (ctx.forceFallback || !hasPersistentDaemonOverrides(ctx.env)) {
         wasm.syncHostHardware(collectNodeHostHardware(ctx.env, cwd));
         const res = wasm.rpc<Record<string, unknown>>(trimmed, params);
@@ -254,8 +349,12 @@ export async function tryDispatchRpcViaWasm<T = unknown>(
     }
   } catch (err) {
     if (err instanceof WasmExecutionError) {
-      // If WASM specifically reports an unsupported native feature (e.g. zstd), let native daemon handle it
-      if (err.message.toLowerCase().includes("unsupported") && !ctx.forceFallback) {
+      // If WASM specifically reports an unsupported native feature (e.g. zstd or excel), let native daemon handle it
+      if (
+        (err.message.toLowerCase().includes("unsupported") ||
+          err.message.toLowerCase().includes("unknown")) &&
+        !ctx.forceFallback
+      ) {
         return { handled: false };
       }
       throw new DaemonRpcError(trimmed, -32000, err.message);

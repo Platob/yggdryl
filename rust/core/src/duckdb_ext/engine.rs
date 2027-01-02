@@ -395,6 +395,58 @@ impl YggdrylDuckDb {
 
         Ok(out)
     }
+
+    /// Alias for [`Self::query_batches`] returning canonical 64-bit nanosecond Arrow `RecordBatch`es.
+    pub fn query_arrow_batches(&self, sql: &str) -> Result<Vec<RecordBatch>> {
+        self.query_batches(sql)
+    }
+
+    /// Executes any URI-native SQL `SELECT` (rewriting single-quoted `'uri'` and double-quoted `"uri"`
+    /// table references across all formats & schemes into `yggdryl_scan('uri')`), `WRITE INTO`,
+    /// `INSERT [OVERWRITE] INTO`, `CREATE [OR REPLACE] TABLE ... AS SELECT`, `COPY ... TO`, or
+    /// `MERGE INTO` statement end-to-end through [`YggdrylDuckDb`] + [`crate::table::Table`]!
+    pub async fn execute_sql_smart(&self, sql: &str) -> Result<crate::expr::SqlDmlOutcome> {
+        use crate::expr::{
+            BaseExpression, MergeSource, SqlDmlOutcome, apply_merge_into_batches,
+            apply_write_into_batches,
+        };
+
+        if let Ok(parsed) = Expression::parse_sql(sql) {
+            match parsed {
+                Expression::WriteInto(w) => {
+                    let q_sql = w
+                        .raw_query_sql
+                        .clone()
+                        .unwrap_or_else(|| w.query.to_sql());
+                    let batches = self.query_batches(&q_sql)?;
+                    return apply_write_into_batches(&w, batches).await;
+                }
+                Expression::MergeInto(m) => {
+                    let source_batches = match &m.source {
+                        MergeSource::Uri { uri } => {
+                            let scan_sql =
+                                format!("SELECT * FROM '{}'", uri.replace('\'', "''"));
+                            self.query_batches(&scan_sql)?
+                        }
+                        MergeSource::Query {
+                            query,
+                            raw_query_sql,
+                        } => {
+                            let q_sql = raw_query_sql
+                                .clone()
+                                .unwrap_or_else(|| query.to_sql());
+                            self.query_batches(&q_sql)?
+                        }
+                    };
+                    return apply_merge_into_batches(&m, source_batches).await;
+                }
+                _ => {}
+            }
+        }
+
+        let batches = self.query_batches(sql)?;
+        Ok(SqlDmlOutcome::from_query_batches(batches))
+    }
 }
 
 fn sanitize_sql_identifier(name: &str) -> String {
@@ -413,6 +465,8 @@ pub fn sql_prefers_duckdb_engine(sql: &str) -> bool {
         || upper.starts_with("SUMMARIZE ")
         || upper.starts_with("EXPLAIN ")
         || upper.starts_with("PRAGMA ")
+        || upper.starts_with("MERGE ")
+        || upper.starts_with("WRITE ")
     {
         return true;
     }
@@ -441,9 +495,12 @@ pub fn sql_prefers_duckdb_engine(sql: &str) -> bool {
     false
 }
 
-/// Scans `sql` outside string literals for `FROM '<uri>'` and `JOIN '<uri>'` table references
-/// and transparently rewrites Yggdryl URIs (`.zip#`, `?entry=`, `mem://`, `iceberg://`, `s3://`,
-/// `.avro`, `.arrow`, `.ipc`, `.tsv`, `.gz`, `.zst`, `.lz4`, folders) into `yggdryl_scan('<uri>')`!
+/// Scans `sql` outside comments and unrelated string literals for `FROM '<uri>'`, `FROM "<uri>"`,
+/// `JOIN '<uri>'`, and `JOIN "<uri>"` table references and transparently rewrites Yggdryl URIs
+/// (`.xlsx`, `.xlsm`, `#Sheet2`, `?sheet=...`, `.zip#`, `?entry=`, `mem://`, `dram://`, `iceberg://`,
+/// `s3://`, `s3tables://`, `hf://`, `http://`, `https://`, `.avro`, `.arrow`, `.ipc`, `.parquet`,
+/// `.tsv`, `.csv`, `.json`, `.jsonl`, `.gz`, `.zst`, `.lz4`, `./...`, folders) into `yggdryl_scan('<uri>')`
+/// while preserving any trailing table alias (`u`, `AS u`, etc.)!
 pub fn rewrite_yggdryl_sql_uris(sql: &str) -> String {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -452,6 +509,28 @@ pub fn rewrite_yggdryl_sql_uris(sql: &str) -> String {
     let mut last_word = String::new();
 
     while i < len {
+        // 1. Preserve `--` line comments verbatim without clobbering `last_word`
+        if bytes[i] == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            let start = i;
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+        // 2. Preserve `/* ... */` block comments verbatim without clobbering `last_word`
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            out.push_str(&sql[start..i]);
+            continue;
+        }
+
         let ch = sql[i..].chars().next().unwrap();
         let ch_len = ch.len_utf8();
 
@@ -459,28 +538,63 @@ pub fn rewrite_yggdryl_sql_uris(sql: &str) -> String {
             // Parse single-quoted SQL string literal (handling escaped `''`)
             let start = i;
             i += 1;
+            let mut unescaped = String::new();
             while i < len {
                 if bytes[i] == b'\'' {
                     if i + 1 < len && bytes[i + 1] == b'\'' {
+                        unescaped.push('\'');
                         i += 2;
                         continue;
                     }
                     i += 1;
                     break;
                 }
-                i += sql[i..].chars().next().unwrap().len_utf8();
+                let c = sql[i..].chars().next().unwrap();
+                unescaped.push(c);
+                i += c.len_utf8();
             }
             let literal_with_quotes = &sql[start..i];
-            let inner = literal_with_quotes
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-                .unwrap_or("");
-
             let prev_kw = last_word.to_ascii_uppercase();
-            if matches!(prev_kw.as_str(), "FROM" | "JOIN") && should_wrap_in_yggdryl_scan(inner) {
+            if matches!(prev_kw.as_str(), "FROM" | "JOIN")
+                && should_wrap_in_yggdryl_scan(&unescaped)
+            {
                 out.push_str("yggdryl_scan(");
                 out.push_str(literal_with_quotes);
                 out.push(')');
+            } else {
+                out.push_str(literal_with_quotes);
+            }
+            last_word.clear();
+            continue;
+        }
+
+        if ch == '"' {
+            // Parse double-quoted identifier or double-quoted URI table reference (handling escaped `""`)
+            let start = i;
+            i += 1;
+            let mut unescaped = String::new();
+            while i < len {
+                if bytes[i] == b'"' {
+                    if i + 1 < len && bytes[i + 1] == b'"' {
+                        unescaped.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                let c = sql[i..].chars().next().unwrap();
+                unescaped.push(c);
+                i += c.len_utf8();
+            }
+            let literal_with_quotes = &sql[start..i];
+            let prev_kw = last_word.to_ascii_uppercase();
+            if matches!(prev_kw.as_str(), "FROM" | "JOIN")
+                && should_wrap_in_yggdryl_scan(&unescaped)
+            {
+                out.push_str("yggdryl_scan('");
+                out.push_str(&unescaped.replace('\'', "''"));
+                out.push_str("')");
             } else {
                 out.push_str(literal_with_quotes);
             }
@@ -514,23 +628,30 @@ pub fn rewrite_yggdryl_sql_uris(sql: &str) -> String {
     out
 }
 
-fn should_wrap_in_yggdryl_scan(uri_lit: &str) -> bool {
+pub fn should_wrap_in_yggdryl_scan(uri_lit: &str) -> bool {
     let trimmed = uri_lit.trim();
     if trimmed.is_empty() {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    // Always route Yggdryl schemes, `.zip` virtual archives, compressed streams, Avro, Arrow IPC, TSV, CSV, JSON, Parquet, and folders through `yggdryl_scan`!
     if lower.starts_with("mem://")
         || lower.starts_with("dram://")
         || lower.starts_with("iceberg://")
         || lower.starts_with("s3://")
+        || lower.starts_with("s3a://")
+        || lower.starts_with("s3n://")
+        || lower.starts_with("s3tables://")
+        || lower.starts_with("arn:aws:s3")
         || lower.starts_with("file://")
         || lower.starts_with("local://")
         || lower.starts_with("fs://")
         || lower.starts_with("http://")
         || lower.starts_with("https://")
         || lower.starts_with("hf://")
+        || lower.starts_with("./")
+        || lower.starts_with("../")
+        || lower.starts_with(".\\")
+        || lower.starts_with("..\\")
         || lower.contains(".zip#")
         || lower.contains(".zip?")
         || lower.ends_with(".zip")
@@ -542,14 +663,20 @@ fn should_wrap_in_yggdryl_scan(uri_lit: &str) -> bool {
     {
         return true;
     }
+
+    // Strip `#Sheet2` fragment and `?sheet=...` query string when checking format extensions!
+    let path_only = lower.split(['#', '?']).next().unwrap_or(&lower);
     for ext in [
-        ".arrow", ".ipc", ".feather", ".avro", ".parquet", ".pq", ".csv", ".tsv", ".tab",
-        ".json", ".jsonl", ".ndjson", ".gz", ".gzip", ".zst", ".zstd", ".lz4", ".deflate", "/",
-        "\\",
+        ".xlsx", ".xlsm", ".arrow", ".ipc", ".feather", ".avro", ".parquet", ".pq", ".csv",
+        ".tsv", ".tab", ".json", ".jsonl", ".ndjson", ".gz", ".gzip", ".zst", ".zstd", ".lz4",
+        ".deflate", ".zip", "/", "\\",
     ] {
-        if lower.ends_with(ext) {
+        if path_only.ends_with(ext) {
             return true;
         }
+    }
+    if path_only.starts_with('/') && path_only.len() > 1 {
+        return true;
     }
     false
 }

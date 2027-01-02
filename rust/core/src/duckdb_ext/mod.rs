@@ -22,7 +22,8 @@ use crate::error::{Error, Result};
 pub use engine::{DuckDbEngineConfig, YggdrylDuckDb, rewrite_yggdryl_sql_uris};
 pub use vscalar::{
     YggdrylMediaTypeScalar, YggdrylNowNsScalar, YggdrylUriCanonicalScalar, YggdrylUriExtScalar,
-    YggdrylUriSchemeScalar, YggdrylUuidV7Scalar, YggdrylVariantGetScalar,
+    YggdrylUriSchemeScalar, YggdrylUuidEventScalar, YggdrylUuidTsNsScalar, YggdrylUuidV7Scalar,
+    YggdrylVariantGetScalar, YggdrylXxh3_64Scalar, YggdrylXxh3_128Scalar, YggdrylXxh64Scalar,
 };
 pub use vtab::{YggdrylGlobVTab, YggdrylIcebergVTab, YggdrylLsVTab, YggdrylScanVTab};
 
@@ -39,18 +40,20 @@ pub trait BaseDuckDbExtension: Send + Sync {
 /// Official built-in `yggdryl` DuckDB 2.0 extension registering:
 /// - Table functions (`VTab` with projection pushdown & bounded-memory streaming):
 ///   - `yggdryl_arrow(token)` (zero-copy in-memory `ArrowBatchRegistration`)
-///   - `yggdryl_scan(uri [, branch := '...'])` (any Yggdryl `URI`, `.gz`/`.zst`/`.lz4`, `.zip#entry`, `mem://`, `iceberg://`, `s3://`, folder, or `.avro`)
+///   - `yggdryl_scan(uri [, branch := '...'])` & `read_table(uri)` (any Yggdryl `URI`, `.xlsx`/`.xlsm`, `#Sheet2`, `.gz`/`.zst`/`.lz4`, `.zip#entry`, `mem://`, `iceberg://`, `s3://`, folder, or `.avro`)
 ///   - `yggdryl_iceberg(uri [, branch := 'main', snapshot_id := ..., as_of_ns := ...])` (Apache Iceberg v3 with branch & time-travel)
 ///   - `yggdryl_ls(uri [, recursive := false])` (virtual & physical directory listing across disk, S3, RAM & `.zip#`)
 ///   - `yggdryl_glob(uri, pattern)` (globbed file discovery across disk, S3, RAM & `.zip#`)
 /// - Vectorized Arrow scalar functions (`VArrowScalar` / `VScalar`):
-///   - `yggdryl_uri_canonical(uri)`
-///   - `yggdryl_uri_scheme(uri)`
-///   - `yggdryl_uri_ext(uri)`
-///   - `yggdryl_media_type(uri)`
+///   - `yggdryl_uri_canonical(uri)`, `yggdryl_uri_scheme(uri)`, `yggdryl_uri_ext(uri)`, `yggdryl_media_type(uri)`
 ///   - `yggdryl_variant_get(payload, path)`
 ///   - `yggdryl_now_ns()`
-///   - `yggdryl_uuid_v7()`
+///   - `yggdryl_uuid_v7()` / `uuid_v7()`
+///   - `yggdryl_uuid_event(ts_ns, [domain,] payload)` / `uuid_event(...)`
+///   - `yggdryl_uuid_ts_ns(uuid)` / `uuid_ts_ns(uuid)`
+///   - `yggdryl_xxh3_64(payload)` / `xxh3_64(payload)`
+///   - `yggdryl_xxh3_128(payload)` / `xxh3_128(payload)`
+///   - `yggdryl_xxh64(payload [, seed])` / `xxh64(payload [, seed])`
 #[derive(Debug, Clone, Copy, Default)]
 pub struct YggdrylDuckDbExtension;
 
@@ -62,6 +65,7 @@ impl BaseDuckDbExtension for YggdrylDuckDbExtension {
     fn register(&self, conn: &Connection) -> Result<()> {
         conn.register_table_function::<ArrowVTab>("yggdryl_arrow")?;
         conn.register_table_function::<YggdrylScanVTab>("yggdryl_scan")?;
+        let _ = conn.register_table_function::<YggdrylScanVTab>("read_table");
         conn.register_table_function::<YggdrylIcebergVTab>("yggdryl_iceberg")?;
         conn.register_table_function::<YggdrylLsVTab>("yggdryl_ls")?;
         conn.register_table_function::<YggdrylGlobVTab>("yggdryl_glob")?;
@@ -73,6 +77,19 @@ impl BaseDuckDbExtension for YggdrylDuckDbExtension {
         conn.register_scalar_function::<YggdrylVariantGetScalar>("yggdryl_variant_get")?;
         conn.register_scalar_function::<YggdrylNowNsScalar>("yggdryl_now_ns")?;
         conn.register_scalar_function::<YggdrylUuidV7Scalar>("yggdryl_uuid_v7")?;
+        conn.register_scalar_function::<YggdrylUuidEventScalar>("yggdryl_uuid_event")?;
+        conn.register_scalar_function::<YggdrylUuidTsNsScalar>("yggdryl_uuid_ts_ns")?;
+        conn.register_scalar_function::<YggdrylXxh3_64Scalar>("yggdryl_xxh3_64")?;
+        conn.register_scalar_function::<YggdrylXxh3_128Scalar>("yggdryl_xxh3_128")?;
+        conn.register_scalar_function::<YggdrylXxh64Scalar>("yggdryl_xxh64")?;
+
+        // Best-effort short convenience aliases (skipped silently if already registered)
+        let _ = conn.register_scalar_function::<YggdrylXxh3_64Scalar>("xxh3_64");
+        let _ = conn.register_scalar_function::<YggdrylXxh3_128Scalar>("xxh3_128");
+        let _ = conn.register_scalar_function::<YggdrylXxh64Scalar>("xxh64");
+        let _ = conn.register_scalar_function::<YggdrylUuidV7Scalar>("uuid_v7");
+        let _ = conn.register_scalar_function::<YggdrylUuidEventScalar>("uuid_event");
+        let _ = conn.register_scalar_function::<YggdrylUuidTsNsScalar>("uuid_ts_ns");
         Ok(())
     }
 }

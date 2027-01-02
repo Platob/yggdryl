@@ -17,6 +17,8 @@ import { registerEngineCommand } from "./commands/engine.js";
 import { registerAgentsCommand } from "./commands/agents.js";
 import { registerChatCommands } from "./commands/chat.js";
 import { registerDataCommand } from "./commands/data.js";
+import { registerFsCommand } from "./commands/fs.js";
+import { registerTableCommand } from "./commands/table.js";
 import { registerSqlCommand } from "./commands/sql.js";
 import { registerIcebergCommand } from "./commands/iceberg.js";
 import { registerUriCommand } from "./commands/uri.js";
@@ -43,7 +45,7 @@ const COMMAND_SECTIONS: ReadonlyArray<{ title: string; commands: readonly string
   },
   {
     title: "Universal Data I/O, DuckDB 2.0 SQL, Apache Iceberg v3 & URI",
-    commands: ["data", "sql", "iceberg", "uri"],
+    commands: ["fs", "table", "data", "sql", "iceberg", "uri"],
   },
   {
     title: "AI Memory, DRAM Pool, Connections, Cloud & Ecosystem",
@@ -177,7 +179,9 @@ export function createProgram(existingCtx?: CliContext): Command {
   registerChatCommands(program, getCtx);
   registerAgentsCommand(program, getCtx);
 
-  // Section 4: Universal Data Read/Write, DuckDB 2.0 SQL, Apache Iceberg v3 & URI
+  // Section 4: Universal Filesystem, 10-Format Table Read/Write, DuckDB 2.0 SQL, Apache Iceberg v3 & URI
+  registerFsCommand(program, getCtx);
+  registerTableCommand(program, getCtx);
   registerDataCommand(program, getCtx);
   registerSqlCommand(program, getCtx);
   registerIcebergCommand(program, getCtx);

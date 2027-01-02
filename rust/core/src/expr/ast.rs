@@ -336,6 +336,290 @@ pub struct LimitExpr {
     pub offset: usize,
 }
 
+/// Relational SQL `JOIN` type (`INNER`, `LEFT`, `RIGHT`, `FULL`, `CROSS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinKind {
+    Inner,
+    Left,
+    Right,
+    Full,
+    Cross,
+}
+
+impl JoinKind {
+    pub const fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::Inner => "INNER JOIN",
+            Self::Left => "LEFT JOIN",
+            Self::Right => "RIGHT JOIN",
+            Self::Full => "FULL OUTER JOIN",
+            Self::Cross => "CROSS JOIN",
+        }
+    }
+}
+
+/// Relational `JOIN` AST node stored inside `SelectExpr.from` (preserving `SelectExpr` field layout).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JoinExpr {
+    pub left: Box<Expression>,
+    pub right: Box<Expression>,
+    pub kind: JoinKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Box<Expression>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub using_columns: Vec<String>,
+}
+
+/// URI-native SQL `WRITE INTO` / `INSERT [OVERWRITE] INTO` / `CREATE [OR REPLACE] TABLE ... AS SELECT` / `COPY ... TO` AST node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WriteIntoExpr {
+    pub target_uri: String,
+    pub mode: crate::table::WriteMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<crate::table::BySelector>,
+    pub query: Box<Expression>,
+    /// Optional raw SQL text of the `SELECT` query so native DuckDB can execute full analytical SQL (`WITH`, `OVER`, `QUALIFY`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_query_sql: Option<String>,
+}
+
+/// Source relation for `MERGE INTO <target> USING <source> ON <cond>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source_kind", rename_all = "snake_case")]
+pub enum MergeSource {
+    Uri {
+        uri: String,
+    },
+    Query {
+        query: Box<Expression>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw_query_sql: Option<String>,
+    },
+}
+
+/// Action for a `WHEN MATCHED [AND <predicate>] THEN ...` clause in `MERGE INTO`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MergeMatchedAction {
+    /// `UPDATE SET *` — updates all incoming source columns on matched target rows.
+    UpdateAll,
+    /// `UPDATE SET col1 = expr1, col2 = expr2, ...`
+    UpdateSet {
+        assignments: Vec<(String, Expression)>,
+    },
+    /// `DELETE` — deletes matched target rows.
+    Delete,
+}
+
+/// A single `WHEN MATCHED [AND <predicate>] THEN ...` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeWhenMatched {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<Expression>,
+    pub action: MergeMatchedAction,
+}
+
+/// Action for a `WHEN NOT MATCHED [AND <predicate>] THEN ...` clause in `MERGE INTO`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum MergeNotMatchedAction {
+    /// `INSERT *` — inserts all incoming source columns (auto-evolving/aligning target schema).
+    InsertAll,
+    /// `INSERT [(col1, col2, ...)] VALUES (expr1, expr2, ...)`
+    InsertValues {
+        columns: Vec<String>,
+        values: Vec<Expression>,
+    },
+}
+
+/// A single `WHEN NOT MATCHED [AND <predicate>] THEN ...` clause.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeWhenNotMatched {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<Expression>,
+    pub action: MergeNotMatchedAction,
+}
+
+/// Full ANSI / Delta / Iceberg / DuckDB `MERGE INTO '<target_uri>' ...` AST node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MergeIntoExpr {
+    pub target_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_alias: Option<String>,
+    pub source: MergeSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_alias: Option<String>,
+    pub on: Box<Expression>,
+    /// Extracted `(target_col, source_col)` equi-join key pairs from `ON t.<k> = s.<k> [AND ...]`.
+    #[serde(default)]
+    pub join_keys: Vec<(String, String)>,
+    #[serde(default)]
+    pub pure_equi_on: bool,
+    pub when_matched: Vec<MergeWhenMatched>,
+    pub when_not_matched: Vec<MergeWhenNotMatched>,
+}
+
+impl MergeIntoExpr {
+    /// Converts extracted target equi-join keys into a [`crate::table::BySelector`] when present.
+    pub fn by_selector(&self) -> Option<crate::table::BySelector> {
+        if self.join_keys.is_empty() {
+            None
+        } else {
+            Some(crate::table::BySelector::columns(
+                self.join_keys.iter().map(|(t, _)| t.clone()).collect::<Vec<_>>(),
+            ))
+        }
+    }
+
+    /// Returns `true` when this `MERGE INTO` statement is a standard full upsert
+    /// (`ON t.k = s.k WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *` with matching column names)
+    /// that can be pushed straight down to `TableWriteOptions::merge_by(by_keys)`!
+    pub fn is_standard_full_upsert(&self) -> bool {
+        !self.join_keys.is_empty()
+            && self.pure_equi_on
+            && self
+                .join_keys
+                .iter()
+                .all(|(tk, sk)| tk.eq_ignore_ascii_case(sk))
+            && self.when_matched.len() == 1
+            && self.when_matched[0].predicate.is_none()
+            && matches!(self.when_matched[0].action, MergeMatchedAction::UpdateAll)
+            && self.when_not_matched.len() == 1
+            && self.when_not_matched[0].predicate.is_none()
+            && matches!(
+                self.when_not_matched[0].action,
+                MergeNotMatchedAction::InsertAll
+            )
+    }
+}
+
+/// Extracts `(target_col, source_col)` equi-join key pairs from a `MERGE ... ON <expr>` condition,
+/// returning `(join_keys, all_conjuncts_are_equi_joins)`.
+pub fn extract_merge_equi_join_keys(
+    on: &Expression,
+    target_alias: Option<&str>,
+    source_alias: Option<&str>,
+) -> (Vec<(String, String)>, bool) {
+    fn flatten_and<'a>(e: &'a Expression, out: &mut Vec<&'a Expression>) {
+        if let Expression::Binary {
+            left,
+            op: BinaryOp::And,
+            right,
+        } = e
+        {
+            flatten_and(left, out);
+            flatten_and(right, out);
+        } else {
+            out.push(e);
+        }
+    }
+
+    fn split_qual(raw: &str) -> (Option<&str>, &str) {
+        if let Some((prefix, rest)) = raw.split_once('.') {
+            if !rest.is_empty() && !rest.contains('.') {
+                return (Some(prefix), rest);
+            }
+        }
+        (None, raw)
+    }
+
+    let mut conjuncts = Vec::new();
+    flatten_and(on, &mut conjuncts);
+    let mut keys = Vec::new();
+    let mut pure_equi = !conjuncts.is_empty();
+
+    for conj in conjuncts {
+        if let Expression::Binary {
+            left,
+            op: BinaryOp::Eq,
+            right,
+        } = conj
+        {
+            if let (Expression::Column { name: ln }, Expression::Column { name: rn }) =
+                (left.as_ref(), right.as_ref())
+            {
+                let (lt, lc) = split_qual(ln);
+                let (rt, rc) = split_qual(rn);
+                let pair = match (target_alias, source_alias) {
+                    (Some(ta), Some(sa)) => {
+                        if lt.is_some_and(|x| x.eq_ignore_ascii_case(ta))
+                            && rt.is_some_and(|x| x.eq_ignore_ascii_case(sa))
+                        {
+                            Some((lc.to_string(), rc.to_string()))
+                        } else if lt.is_some_and(|x| x.eq_ignore_ascii_case(sa))
+                            && rt.is_some_and(|x| x.eq_ignore_ascii_case(ta))
+                        {
+                            Some((rc.to_string(), lc.to_string()))
+                        } else if lt.is_some_and(|x| x.eq_ignore_ascii_case(ta)) {
+                            Some((lc.to_string(), rc.to_string()))
+                        } else if rt.is_some_and(|x| x.eq_ignore_ascii_case(ta)) {
+                            Some((rc.to_string(), lc.to_string()))
+                        } else {
+                            Some((lc.to_string(), rc.to_string()))
+                        }
+                    }
+                    (Some(ta), None) => {
+                        if rt.is_some_and(|x| x.eq_ignore_ascii_case(ta))
+                            && !lt.is_some_and(|x| x.eq_ignore_ascii_case(ta))
+                        {
+                            Some((rc.to_string(), lc.to_string()))
+                        } else {
+                            Some((lc.to_string(), rc.to_string()))
+                        }
+                    }
+                    (None, Some(sa)) => {
+                        if lt.is_some_and(|x| x.eq_ignore_ascii_case(sa))
+                            && !rt.is_some_and(|x| x.eq_ignore_ascii_case(sa))
+                        {
+                            Some((rc.to_string(), lc.to_string()))
+                        } else {
+                            Some((lc.to_string(), rc.to_string()))
+                        }
+                    }
+                    (None, None) => Some((lc.to_string(), rc.to_string())),
+                };
+                if let Some(p) = pair {
+                    keys.push(p);
+                    continue;
+                }
+            }
+        }
+        pure_equi = false;
+    }
+
+    (keys, pure_equi)
+}
+
+/// Unified execution result for URI-native SQL `SELECT` queries and `WRITE INTO` / `INSERT INTO` /
+/// `CREATE TABLE AS` / `COPY ... TO` / `MERGE INTO` DML statements.
+#[derive(Debug, Clone)]
+pub struct SqlDmlOutcome {
+    /// Result `RecordBatch`es for `SELECT` queries (or written/merged summary batch for DML).
+    pub batches: Vec<RecordBatch>,
+    /// Populated when the statement was a DML write/merge (`WRITE INTO`, `INSERT`, `CREATE TABLE AS`, `COPY`, `MERGE INTO`).
+    pub write_report: Option<crate::table::TableWriteReport>,
+    /// Target table URI when a DML statement wrote to a URI.
+    pub target_uri: Option<String>,
+    /// Number of rows deleted during a `MERGE INTO ... WHEN MATCHED THEN DELETE` statement.
+    pub rows_deleted: u64,
+}
+
+impl SqlDmlOutcome {
+    pub fn from_query_batches(batches: Vec<RecordBatch>) -> Self {
+        Self {
+            batches,
+            write_report: None,
+            target_uri: None,
+            rows_deleted: 0,
+        }
+    }
+
+    pub fn total_rows(&self) -> usize {
+        self.batches.iter().map(|b| b.num_rows()).sum()
+    }
+}
+
 /// Generic abstract `BaseExpression` interface unifying SQL-like relational queries,
 /// scalar/boolean eval expressions, vectorized Arrow `RecordBatch` evaluation, zone-map pruning,
 /// and centralized Arrow `Schema` / `Field` metadata serialization.
@@ -402,12 +686,12 @@ pub trait BaseExpression: Send + Sync {
 }
 
 /// Unified `Expression` enum encompassing relational plans (`Select`, `Filter`, `Group`, `View`,
-/// `Project`, `Sort`, `Limit`, `TableRef`) and scalar/filter AST nodes (`Column`, `Literal`,
+/// `Project`, `Sort`, `Limit`, `Join`, `WriteInto`, `MergeInto`, `TableRef`) and scalar/filter AST nodes (`Column`, `Literal`,
 /// `Binary`, `Unary`, `Between`, `InList`, `Like`, `Cast`, `Case`, `Function`, `Alias`, `Wildcard`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Expression {
-    // --- Relational Query Expressions ---
+    // --- Relational Query & DML Expressions ---
     Select(Box<SelectExpr>),
     Filter(Box<FilterExpr>),
     Group(Box<GroupExpr>),
@@ -415,8 +699,13 @@ pub enum Expression {
     Project(Box<ProjectExpr>),
     Sort(Box<SortExpr>),
     Limit(Box<LimitExpr>),
+    Join(Box<JoinExpr>),
+    WriteInto(Box<WriteIntoExpr>),
+    MergeInto(Box<MergeIntoExpr>),
     TableRef {
         name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -725,6 +1014,9 @@ impl BaseExpression for Expression {
             Self::Project(_) => "project",
             Self::Sort(_) => "sort",
             Self::Limit(_) => "limit",
+            Self::Join(_) => "join",
+            Self::WriteInto(_) => "write_into",
+            Self::MergeInto(_) => "merge_into",
             Self::TableRef { .. } => "table_ref",
             Self::Wildcard => "wildcard",
             Self::Column { .. } => "column",
@@ -841,8 +1133,109 @@ impl BaseExpression for Expression {
                 }
                 None => format!("LIMIT {} OFFSET {}", l.limit, l.offset),
             },
+            Self::Join(j) => {
+                let left_sql = match j.left.as_ref() {
+                    Self::Select(_) => format!("({})", j.left.to_sql()),
+                    _ => j.left.to_sql(),
+                };
+                let right_sql = match j.right.as_ref() {
+                    Self::Select(_) => format!("({})", j.right.to_sql()),
+                    _ => j.right.to_sql(),
+                };
+                let mut out = format!("{left_sql} {} {right_sql}", j.kind.sql_keyword());
+                if let Some(on) = &j.on {
+                    out.push_str(&format!(" ON {}", on.to_sql()));
+                } else if !j.using_columns.is_empty() {
+                    out.push_str(&format!(" USING ({})", j.using_columns.join(", ")));
+                }
+                out
+            }
+            Self::WriteInto(w) => {
+                let mut out = format!(
+                    "WRITE INTO '{}' MODE {}",
+                    w.target_uri.replace('\'', "''"),
+                    w.mode.as_str().to_ascii_uppercase()
+                );
+                if let Some(by) = &w.by {
+                    if !by.columns.is_empty() {
+                        out.push_str(&format!(" BY ({})", by.columns.join(", ")));
+                    }
+                }
+                out.push(' ');
+                if let Some(raw) = &w.raw_query_sql {
+                    out.push_str(raw);
+                } else {
+                    out.push_str(&w.query.to_sql());
+                }
+                out
+            }
+            Self::MergeInto(m) => {
+                let mut out = format!("MERGE INTO '{}'", m.target_uri.replace('\'', "''"));
+                if let Some(ta) = &m.target_alias {
+                    out.push_str(&format!(" AS {ta}"));
+                }
+                out.push_str(" USING ");
+                match &m.source {
+                    MergeSource::Uri { uri } => {
+                        out.push_str(&format!("'{}'", uri.replace('\'', "''")));
+                    }
+                    MergeSource::Query {
+                        query,
+                        raw_query_sql,
+                    } => {
+                        let q_str = raw_query_sql
+                            .clone()
+                            .unwrap_or_else(|| query.to_sql());
+                        out.push_str(&format!("({q_str})"));
+                    }
+                }
+                if let Some(sa) = &m.source_alias {
+                    out.push_str(&format!(" AS {sa}"));
+                }
+                out.push_str(&format!(" ON {}", m.on.to_sql()));
+                for wm in &m.when_matched {
+                    out.push_str(" WHEN MATCHED");
+                    if let Some(pred) = &wm.predicate {
+                        out.push_str(&format!(" AND {}", pred.to_sql()));
+                    }
+                    match &wm.action {
+                        MergeMatchedAction::UpdateAll => out.push_str(" THEN UPDATE SET *"),
+                        MergeMatchedAction::UpdateSet { assignments } => {
+                            let pairs: Vec<String> = assignments
+                                .iter()
+                                .map(|(c, e)| format!("{c} = {}", e.to_sql()))
+                                .collect();
+                            out.push_str(&format!(" THEN UPDATE SET {}", pairs.join(", ")));
+                        }
+                        MergeMatchedAction::Delete => out.push_str(" THEN DELETE"),
+                    }
+                }
+                for wnm in &m.when_not_matched {
+                    out.push_str(" WHEN NOT MATCHED");
+                    if let Some(pred) = &wnm.predicate {
+                        out.push_str(&format!(" AND {}", pred.to_sql()));
+                    }
+                    match &wnm.action {
+                        MergeNotMatchedAction::InsertAll => out.push_str(" THEN INSERT *"),
+                        MergeNotMatchedAction::InsertValues { columns, values } => {
+                            let vals: Vec<String> = values.iter().map(Self::to_sql).collect();
+                            if columns.is_empty() {
+                                out.push_str(&format!(" THEN INSERT VALUES ({})", vals.join(", ")));
+                            } else {
+                                out.push_str(&format!(
+                                    " THEN INSERT ({}) VALUES ({})",
+                                    columns.join(", "),
+                                    vals.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                out
+            }
             Self::TableRef {
                 name,
+                alias,
                 branch,
                 snapshot_id,
                 as_of_ns,
@@ -859,6 +1252,9 @@ impl BaseExpression for Expression {
                     out.push_str(&format!(" FOR VERSION AS OF {sid}"));
                 } else if let Some(ts) = as_of_ns {
                     out.push_str(&format!(" FOR TIMESTAMP AS OF {ts}"));
+                }
+                if let Some(a) = alias {
+                    out.push_str(&format!(" AS {a}"));
                 }
                 out
             }
@@ -952,7 +1348,8 @@ impl BaseExpression for Expression {
 
     fn referenced_columns(&self) -> BTreeSet<String> {
         let mut cols = BTreeSet::new();
-        collect_referenced_cols(self, &mut cols);
+        let empty_tbl_aliases = BTreeSet::new();
+        collect_referenced_cols(self, &empty_tbl_aliases, &mut cols);
         cols
     }
 
@@ -991,23 +1388,48 @@ impl fmt::Display for Expression {
     }
 }
 
-fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
+fn collect_table_aliases(from_expr: &Expression, out: &mut BTreeSet<String>) {
+    match from_expr {
+        Expression::TableRef { alias: Some(a), .. } => {
+            out.insert(a.to_ascii_lowercase());
+        }
+        Expression::Join(j) => {
+            collect_table_aliases(&j.left, out);
+            collect_table_aliases(&j.right, out);
+        }
+        Expression::Alias { expr, alias } => {
+            out.insert(alias.to_ascii_lowercase());
+            collect_table_aliases(expr, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_referenced_cols(
+    expr: &Expression,
+    table_aliases: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
     match expr {
         Expression::Select(s) => {
+            let mut local_tbl_aliases = table_aliases.clone();
+            if let Some(from) = &s.from {
+                collect_table_aliases(from, &mut local_tbl_aliases);
+            }
             let mut aliases = BTreeSet::new();
             for p in &s.projections {
                 if let Expression::Alias { alias, expr: inner } = p {
                     aliases.insert(alias.clone());
-                    collect_referenced_cols(inner, out);
+                    collect_referenced_cols(inner, &local_tbl_aliases, out);
                 } else {
-                    collect_referenced_cols(p, out);
+                    collect_referenced_cols(p, &local_tbl_aliases, out);
                 }
             }
             if let Some(from) = &s.from {
-                collect_referenced_cols(from, out);
+                collect_referenced_cols(from, &local_tbl_aliases, out);
             }
             if let Some(f) = &s.filter {
-                collect_referenced_cols(f, out);
+                collect_referenced_cols(f, &local_tbl_aliases, out);
             }
             for g in &s.group_by {
                 if let Expression::Column { name } = g {
@@ -1015,11 +1437,11 @@ fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
                         continue;
                     }
                 }
-                collect_referenced_cols(g, out);
+                collect_referenced_cols(g, &local_tbl_aliases, out);
             }
             if let Some(h) = &s.having {
                 let mut h_cols = BTreeSet::new();
-                collect_referenced_cols(h, &mut h_cols);
+                collect_referenced_cols(h, &local_tbl_aliases, &mut h_cols);
                 for c in h_cols {
                     if !aliases.contains(&c) {
                         out.insert(c);
@@ -1028,7 +1450,7 @@ fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
             }
             for ord in &s.order_by {
                 let mut o_cols = BTreeSet::new();
-                collect_referenced_cols(&ord.expr, &mut o_cols);
+                collect_referenced_cols(&ord.expr, &local_tbl_aliases, &mut o_cols);
                 for c in o_cols {
                     if !aliases.contains(&c) {
                         out.insert(c);
@@ -1036,51 +1458,107 @@ fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
                 }
             }
         }
+        Expression::Join(j) => {
+            collect_referenced_cols(&j.left, table_aliases, out);
+            collect_referenced_cols(&j.right, table_aliases, out);
+            if let Some(on) = &j.on {
+                collect_referenced_cols(on, table_aliases, out);
+            }
+            for u in &j.using_columns {
+                out.insert(u.clone());
+            }
+        }
+        Expression::WriteInto(w) => {
+            collect_referenced_cols(&w.query, table_aliases, out);
+        }
+        Expression::MergeInto(m) => {
+            let mut local_tbl_aliases = table_aliases.clone();
+            if let Some(ta) = &m.target_alias {
+                local_tbl_aliases.insert(ta.to_ascii_lowercase());
+            }
+            if let Some(sa) = &m.source_alias {
+                local_tbl_aliases.insert(sa.to_ascii_lowercase());
+            }
+            if let MergeSource::Query { query, .. } = &m.source {
+                collect_referenced_cols(query, &local_tbl_aliases, out);
+            }
+            collect_referenced_cols(&m.on, &local_tbl_aliases, out);
+            for wm in &m.when_matched {
+                if let Some(p) = &wm.predicate {
+                    collect_referenced_cols(p, &local_tbl_aliases, out);
+                }
+                if let MergeMatchedAction::UpdateSet { assignments } = &wm.action {
+                    for (_, e) in assignments {
+                        collect_referenced_cols(e, &local_tbl_aliases, out);
+                    }
+                }
+            }
+            for wnm in &m.when_not_matched {
+                if let Some(p) = &wnm.predicate {
+                    collect_referenced_cols(p, &local_tbl_aliases, out);
+                }
+                if let MergeNotMatchedAction::InsertValues { values, .. } = &wnm.action {
+                    for v in values {
+                        collect_referenced_cols(v, &local_tbl_aliases, out);
+                    }
+                }
+            }
+        }
         Expression::Filter(f) => {
             if let Some(inp) = &f.input {
-                collect_referenced_cols(inp, out);
+                collect_referenced_cols(inp, table_aliases, out);
             }
-            collect_referenced_cols(&f.predicate, out);
+            collect_referenced_cols(&f.predicate, table_aliases, out);
         }
         Expression::Group(g) => {
             if let Some(inp) = &g.input {
-                collect_referenced_cols(inp, out);
+                collect_referenced_cols(inp, table_aliases, out);
             }
             for k in &g.keys {
-                collect_referenced_cols(k, out);
+                collect_referenced_cols(k, table_aliases, out);
             }
             for a in &g.aggregates {
-                collect_referenced_cols(a, out);
+                collect_referenced_cols(a, table_aliases, out);
             }
             if let Some(h) = &g.having {
-                collect_referenced_cols(h, out);
+                collect_referenced_cols(h, table_aliases, out);
             }
         }
-        Expression::View(v) => collect_referenced_cols(&v.query, out),
+        Expression::View(v) => collect_referenced_cols(&v.query, table_aliases, out),
         Expression::Project(p) => {
             if let Some(inp) = &p.input {
-                collect_referenced_cols(inp, out);
+                collect_referenced_cols(inp, table_aliases, out);
             }
             for e in &p.exprs {
-                collect_referenced_cols(e, out);
+                collect_referenced_cols(e, table_aliases, out);
             }
         }
         Expression::Sort(s) => {
             if let Some(inp) = &s.input {
-                collect_referenced_cols(inp, out);
+                collect_referenced_cols(inp, table_aliases, out);
             }
             for o in &s.order_by {
-                collect_referenced_cols(&o.expr, out);
+                collect_referenced_cols(&o.expr, table_aliases, out);
             }
         }
         Expression::Limit(l) => {
             if let Some(inp) = &l.input {
-                collect_referenced_cols(inp, out);
+                collect_referenced_cols(inp, table_aliases, out);
             }
         }
         Expression::Column { name } => {
-            // For `variant_meta.layer`, the physical Arrow column is `variant_meta`!
-            let base = name.split('.').next().unwrap_or(name.as_str());
+            // Strip leading SQL table alias when `u.id` refers to table alias `u`,
+            // while keeping `variant_meta` as physical root column for `variant_meta.layer`!
+            let effective = match name.split_once('.') {
+                Some((prefix, rest))
+                    if !rest.is_empty()
+                        && table_aliases.contains(&prefix.to_ascii_lowercase()) =>
+                {
+                    rest
+                }
+                _ => name.as_str(),
+            };
+            let base = effective.split('.').next().unwrap_or(effective);
             if !base.is_empty() && base != "*" {
                 out.insert(base.to_string());
             }
@@ -1088,22 +1566,22 @@ fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
         Expression::Alias { expr, .. }
         | Expression::Unary { expr, .. }
         | Expression::Cast { expr, .. }
-        | Expression::Like { expr, .. } => collect_referenced_cols(expr, out),
+        | Expression::Like { expr, .. } => collect_referenced_cols(expr, table_aliases, out),
         Expression::Binary { left, right, .. } => {
-            collect_referenced_cols(left, out);
-            collect_referenced_cols(right, out);
+            collect_referenced_cols(left, table_aliases, out);
+            collect_referenced_cols(right, table_aliases, out);
         }
         Expression::Between {
             expr, low, high, ..
         } => {
-            collect_referenced_cols(expr, out);
-            collect_referenced_cols(low, out);
-            collect_referenced_cols(high, out);
+            collect_referenced_cols(expr, table_aliases, out);
+            collect_referenced_cols(low, table_aliases, out);
+            collect_referenced_cols(high, table_aliases, out);
         }
         Expression::InList { expr, list, .. } => {
-            collect_referenced_cols(expr, out);
+            collect_referenced_cols(expr, table_aliases, out);
             for item in list {
-                collect_referenced_cols(item, out);
+                collect_referenced_cols(item, table_aliases, out);
             }
         }
         Expression::Case {
@@ -1112,19 +1590,19 @@ fn collect_referenced_cols(expr: &Expression, out: &mut BTreeSet<String>) {
             else_expr,
         } => {
             if let Some(op) = operand {
-                collect_referenced_cols(op, out);
+                collect_referenced_cols(op, table_aliases, out);
             }
             for (w, t) in when_then {
-                collect_referenced_cols(w, out);
-                collect_referenced_cols(t, out);
+                collect_referenced_cols(w, table_aliases, out);
+                collect_referenced_cols(t, table_aliases, out);
             }
             if let Some(el) = else_expr {
-                collect_referenced_cols(el, out);
+                collect_referenced_cols(el, table_aliases, out);
             }
         }
         Expression::Function { args, .. } => {
             for a in args {
-                collect_referenced_cols(a, out);
+                collect_referenced_cols(a, table_aliases, out);
             }
         }
         Expression::TableRef { .. } | Expression::Wildcard | Expression::Literal { .. } => {}

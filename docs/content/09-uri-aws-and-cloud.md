@@ -1,69 +1,128 @@
-# Unified URI / URL / URN, Auto-Adaptive HTTP, AWS S3 / S3 Tables & Hugging Face Cloud
+# Unified URI / URN, `< 65 KB` Headers, AWS IAM / SSO / Bedrock, 0-HEAD S3 & Cloud
 
-Every file path, in-memory buffer, HTTP/SSE stream, cloud object, AWS resource ARN, managed S3 Table, model repository, Iceberg table, and UUIDv7 agent in Yggdryl routes through a single cohesive stack: **`uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN}`**, **`http::{BaseHttpSession, HttpSession}`**, and **`aws::{AwsConfig, AwsContext, AwsCredentialManager, Ari, Arn, Arl, S3TablesClient}`**.
+Every file path, in-memory buffer, HTTP Arrow IPC stream, cloud object, AWS resource ARN, managed S3 Table, model repository, Iceberg table, and UUIDv7 agent in Yggdryl routes through a single cohesive stack: **`uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN, Headers}`**, **`http::{BaseHttpSession, HttpSession}`**, and **`aws::{AwsConfig, AwsContext, AwsCredentialManager, Ari, Arn, Arl, IamClient, SsoClient, BedrockClient, S3TablesClient}`**.
 
 ---
 
-## 1. Unified Locator Hierarchy (`uri` & `aws`)
+## 1. Unified Locator Hierarchy, Authority/Query Properties & `< 65 KB` `Headers`
 
-| Type | Trait | Supported Schemes & Examples |
+| Type | Trait | Supported Schemes & Inline Authority / Query Property Examples |
 | :--- | :--- | :--- |
 | **`URI`** | `BaseURI` | Universal super-enum wrapping `Lrl`, `Mrl`, `Arl` (`s3://`, `s3tables://`), `HttpUri` (`http://`, `https://`, `hf://`), `IcebergUri`, `URL`, and `URN` |
-| **`URL`** | `BaseURL` | Network & storage locators (`https://...`, `s3://bucket/prefix/part-0.parquet`, `s3tables://lake-tb/analytics/orders`, `hf://Qwen/Qwen3-8B-GGUF/model.gguf`) |
+| **`URL`** | `BaseURL` | Network & storage locators with inline profile/region/sheet completion (`s3://analytics-prod@yggdryl-lake/events.parquet?region=eu-central-2`, `./finance.xlsx#Q1_Sales`) |
 | **`URN`** | `BaseURN` | Namespace-specific identifiers (`urn:uuid:...`, `arn:aws:s3:::yggdryl-lakehouse/events.parquet`, `arn:aws:s3tables:eu-west-1:123456789012:bucket/lake-tb`) |
-| **`Arn` / `Ari` / `Arl`** | `BaseURN` / `BaseURI` | Structured AWS Resource Names, Identifiers, and Locators across `s3`, `s3tables`, `bedrock`, `sagemaker`, and `sts` |
+| **`Arn` / `Ari` / `Arl`** | `BaseURN` / `BaseURI` | Structured AWS Resource Names, Identifiers, and Locators across `s3`, `s3tables`, `iam`, `sso`, `bedrock`, `sagemaker`, and `sts` |
 
-### `MediaType<MimeType, MimeType>` & Chained Compression Detection
+### URI Authority & Query Property Completion
 
-Inspecting any locator resolves both its **inner semantic format MIME** and its **outer transport/compression chain** automatically:
-- `s3://lake/events.jsonl.zst` -> semantic `application/x-ndjson`, compression chain `[Zstd]`
-- `./archive.zip#2027/metrics.parquet` -> archive container `application/zip`, inner entry `application/vnd.apache.parquet`
+Any `BaseURI` locator can carry per-URI overrides directly in its authority, query string, or fragment—eliminating global environment mutation when joining across multiple AWS accounts or regions:
+- `s3://prod-profile@yggdryl-eu-lake/orders/2027.parquet?region=eu-central-2` — binds AWS profile `prod-profile` and region `eu-central-2` specifically for that URI.
+- `https://data.internal.example/stream/metrics.arrow?proxy=http://proxy.corp:8080` — streams Arrow IPC batches through an explicit HTTP proxy.
+- `file:///warehouse/report.xlsx#Revenue` or `./bundle.zip#tables/sales.jsonl.gz` — addresses an inner Excel worksheet or compressed ZIP archive entry directly.
+
+### Generalized `< 65 KB` `Headers` & `MediaType<MimeType, MimeType>`
+
+Every `BaseURI` exposes a generalized, compacted **`Headers`** map strictly bounded under **`< 65 KB` (`65,535` bytes)** alongside chained `MediaType` detection and streaming `xxh3_64` / `xxh3_128` digests:
+- For **HTTP / S3 / HF** locators: captures RFC 9110 response headers (`content-type`, `etag`, `x-amz-bucket-region`, `content-encoding`, `last-modified`, `x-amz-meta-*`).
+- For **local / `mem://` / archive** locators: exposes normalized filesystem/object attributes, byte length, modification nanosecond timestamps, and compacted `< 65 KB` Arrow/Parquet header metadata.
+
+```bash
+# Inspect generalized <65 KB Headers, MediaType, size & xxh3_64 on any URI
+yggdryl fs stat "s3://prod-profile@yggdryl-lakehouse/events/part-0001.parquet.zst?region=eu-central-2"
+yggdryl fs hash "arn:aws:s3:::yggdryl-lakehouse/events/part-0001.parquet.zst"
+yggdryl uri "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst"
+```
 
 <!-- YGGDRYL_LIVE_URI_TRACE -->
 
 ---
 
-## 2. Streamed `ls(recursive)`, `glob(pattern)` & `parents()`
+## 2. Auto-Adaptive HTTP Engine, Proxies & HTTP Arrow IPC Streams (`yggdryl::http`)
 
-All `BaseURI` operations return lazy asynchronous streams rather than materializing giant directory arrays in memory:
-- **`uri.parents()`**: Yields ancestor locators upward toward the volume/bucket root.
-- **`uri.ls(recursive)`**: Streams child entries; calling `ls` on a single file yields `[self]` if and only if the file exists (and `[]` if missing), powering optimistic I/O checks in a single operation.
-- **`uri.glob("**/*.parquet")`**: Matches wildcards across local filesystems, `mem://` namespaces, and remote `s3://` prefixes.
+`rust/core/src/http/` implements Yggdryl's **`BaseHttpSession`** trait and **`HttpSession`** enum:
+- **Enterprise HTTP/HTTPS Proxy Routing**: Respects `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY`, and inline URI `?proxy=` parameters with automatic `CONNECT` tunneling and secret-redacted diagnostics.
+- **Zero-Copy HTTP Arrow IPC Streaming**: Endpoints serving `application/vnd.apache.arrow.stream` or `.arrow` / `.ipc` files stream directly into `BaseTable` and DuckDB `yggdryl_scan('https://...')` as live Arrow 60 `RecordBatch`es without intermediate disk buffering.
+- **Per-Origin `HostHealthTracker` & AIMD Backpressure**: Tracks EWMA TTFB (`ewma_ttfb_ns`), adaptive timeouts, AIMD concurrency scaling on `429`/`503`, 3-state circuit breaking (`Closed`, `Open`, `HalfOpen`), and cross-origin redirect header stripping (`Authorization`, `Cookie`, `X-Amz-Security-Token`).
+
+---
+
+## 3. AWS IAM CRUD & Interactive `ensure-permissions` Policy Diffing
+
+`yggdryl aws iam` provides built-in SigV4 IAM management and interactive least-privilege policy provisioning without requiring the external Python `aws` CLI:
 
 ```bash
-yggdryl uri inspect "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst"
-yggdryl data ls s3://yggdryl-lakehouse/events/ --recursive
+# Inspect active STS caller identity & principal type
+yggdryl aws iam whoami
+
+# Manage IAM users, roles, and inline/managed policies
+yggdryl aws iam users list
+yggdryl aws iam users create data-bot
+yggdryl aws iam roles list
+yggdryl aws iam policies list --user data-bot
+
+# Preview exact least-privilege S3 + S3 Tables + Bedrock + SageMaker IAM policy diff
+# Prompts interactively [y/N] in TTY before applying (or pass --yes / --dry-run):
+yggdryl aws iam ensure-permissions --extra-buckets yggdryl-lake,yggdryl-spill
+```
+
+> [!IMPORTANT]
+> **Safety-First Interactive Confirmation**: `yggdryl aws iam ensure-permissions` always runs a non-mutating `apply: false` preview first, renders the exact added IAM actions and JSON policy diff, and prompts **`Apply this IAM policy update now? [y/N]:`** in interactive terminals unless `--yes` is explicitly passed.
+
+---
+
+## 4. AWS IAM Identity Center (SSO) OIDC PKCE Loopback Login
+
+`yggdryl aws sso` implements native RFC 7636 **OAuth 2.0 PKCE with a local `127.0.0.1` loopback HTTP redirect listener** (plus RFC 8628 `--device-code` fallback for headless SSH sessions) and caches tokens with **64-bit nanosecond expiration timestamps (`expiration_ns`)**:
+
+```bash
+# Launch browser & authenticate via OIDC PKCE loopback HTTP redirect
+yggdryl aws sso login \
+  --start-url https://my-org.awsapps.com/start \
+  --sso-region us-east-1 \
+  --account-id 123456789012 \
+  --role-name DataPlatformAdmin
+
+# Headless SSH / container login using device authorization code without launching a browser
+yggdryl aws sso login --start-url https://my-org.awsapps.com/start --device-code --no-browser
+
+# Inspect token TTL expiration, accessible accounts, permission sets & STS assume-role
+yggdryl aws sso status
+yggdryl aws sso accounts
+yggdryl aws sso roles --account-id 123456789012
+yggdryl aws sso assume-role --role-arn arn:aws:iam::123456789012:role/YggdrylLakehouseRole
 ```
 
 ---
 
-## 3. Auto-Adaptive HTTP Session Engine (`yggdryl::http`)
+## 5. Optimistic 0-HEAD S3, 3-Tier S3 Remote Spilling & `< 65 KB` S3 Tables
 
-`rust/core/src/http/` provides Yggdryl's domain-owned **`BaseHttpSession`** trait and unified **`HttpSession`** enum (`NativeHttpSession`, `MockHttpSession`, `Custom`):
-- **RFC 9110 Case-Insensitive Multi-Value `HttpHeaders`**: Native `MediaType` `Content-Type` inference, `CompressionCodec` `Content-Encoding` negotiation (automatically omitted on `Range` requests to preserve exact byte offsets), `Content-Range`, `RateLimitInfo`, 64-bit nanosecond `Retry-After` (delta-seconds & HTTP-dates), and secret-redacting `Debug`.
-- **Per-Origin `HostHealthTracker`**: Tracks EWMA TTFB (`ewma_ttfb_ns`), EWMA throughput, adaptive timeouts, **AIMD concurrency limits** (scaling down on `429`/`503` backpressure and recovering on `2xx`), and a 3-state circuit breaker (`Closed`, `Open`, `HalfOpen`).
-- **Best-Effort Retries & Cross-Origin Redirect Security**: Retries transient statuses (`408`, `425`, `429`, `500`, `502`, `503`, `504`) plus cloud `200 OK` XML transient payloads (`SlowDown`, `InternalError`), manages RFC 6265 `CookieJar` sessions, and automatically strips `Authorization` / `Cookie` / `X-Amz-Security-Token` headers when following cross-origin redirects (such as Hugging Face Hub -> CDN/S3 presigned URLs).
-- **Real-Time Streaming**: First-class `ByteStream`, WHATWG `SseEvent` (`text/event-stream`), and `NdjsonStream` (`application/x-ndjson`) parsers with streaming Gzip decompression.
+Yggdryl shares a single **`global_aws_context()`** (`AwsContext` + `AwsCredentialManager` with 64-bit nanosecond TTL caching) across general-purpose S3, Amazon S3 Tables, Bedrock, and SageMaker:
+- **Optimistic 0-HEAD S3 Reads & Writes**: Issues `GET` (with suffix/byte-range footer reads for Parquet) and `PUT` / Concurrent Multipart Uploads directly without preflight `HEAD` existence round-trips, cutting S3 request latency and API costs in half while handling `NoSuchKey` (`404`) optimistically.
+- **3-Tier DRAM -> Local `mmap` -> Remote `s3://` Spilling**: When analytical joins or large `dram://` tables exceed configured Host DRAM and local NVMe scratch budgets, Yggdryl transparently spills encrypted/Zstd-compressed Arrow IPC segments to a configured `s3://` spill prefix and cleans them up via batch `DeleteObjects`.
+- **Amazon S3 Tables (`s3tables`) with `< 65 KB` Arrow Schemas**: Full SigV4 `"s3tables"` support for Table Buckets, Namespaces, managed `ICEBERG` v3 tables, `< 65 KB` compacted schema registration, and atomic CAS `metadata-location` commits.
+
+```bash
+yggdryl aws status
+yggdryl aws validate --bucket my-yggdryl-bucket --table-bucket my-yggdryl-tables
+yggdryl aws s3tables --action list-buckets
+```
 
 ---
 
-## 4. Optimized AWS S3 & Amazon S3 Tables (`s3` + `s3tables`)
+## 6. Live AWS Bedrock & SageMaker Model Discovery
 
-Yggdryl shares a single **`global_aws_context()`** (`AwsContext` + `AwsCredentialManager` with 64-bit nanosecond TTL caching) across general-purpose S3 buckets, **Amazon S3 Tables (`s3tables`)**, Bedrock, SageMaker, and STS:
-- **High-Throughput S3 Read/Writes (`aws::s3`)**:
-  - Automatic upgrade to **Concurrent S3 Multipart Upload** (`CreateMultipartUpload` -> parallel `UploadPart` workers -> `CompleteMultipartUpload`, with automatic `AbortMultipartUpload` cleanup on failure).
-  - Concurrent multi-connection **`Range` GET** downloads protected by `If-Match: <ETag>`.
-  - Automatic **`x-amz-bucket-region`** discovery & SigV4 region re-signing cache, region-aware `CreateBucket` `LocationConstraint`, and batch `POST /?delete` (`DeleteObjects` with `x-amz-checksum-sha256`).
-- **Amazon S3 Tables (`aws::s3tables::S3TablesClient`)**:
-  - Full SigV4 `"s3tables"` support for Table Buckets, Namespaces, managed `ICEBERG` tables, atomic CAS `metadata-location` updates, and the `/iceberg` REST catalog endpoint.
+When AWS credentials or an active `yggdryl aws sso` session are present, Yggdryl dynamically discovers **Amazon Bedrock foundation models**, **cross-region inference profiles**, and **live Amazon SageMaker real-time endpoints**, surfacing them seamlessly alongside local 3-tier GGUF/Safetensors models:
 
 ```bash
-# Inspect active AWS region, credential source, and supported scopes (s3, s3tables, bedrock, sagemaker, sts)
-yggdryl aws status
+# List live Bedrock foundation models, inference profiles & active SageMaker endpoints
+yggdryl aws bedrock models
+yggdryl aws bedrock profiles
+yggdryl aws bedrock sagemaker-endpoints
 
-# Run full live AWS S3 + S3 Tables validation (Single-PUT, Range GET, Concurrent Multipart Upload, Parquet MergeBy, S3 Tables)
-yggdryl aws validate --bucket my-yggdryl-bucket --table-bucket my-yggdryl-tables
+# Run a 1-line live connectivity & latency smoke test (defaults to cheapest Bedrock model)
+yggdryl aws bedrock test --prompt "Confirm Yggdryl SigV4 Bedrock streaming."
 
-# List Amazon S3 Table Buckets
-yggdryl aws s3tables --action list-buckets
+# View unified local 3-tier + live AWS Bedrock/SageMaker models in the model registry
+yggdryl models list --provider all
+yggdryl models list --provider aws
 ```

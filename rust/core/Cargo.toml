@@ -26,6 +26,7 @@ hmac = "0.12"
 hex = "0.4"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = "0.14"
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 bytes = "1"
 arrow-array = "60"
 arrow-buffer = "60"

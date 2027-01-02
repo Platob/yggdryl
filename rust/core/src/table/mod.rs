@@ -22,6 +22,7 @@ pub mod arrow_io;
 pub mod avro;
 pub mod display;
 pub mod dram_table;
+pub mod excel;
 pub mod formats;
 pub mod io_modes;
 pub mod ipc_wire;
@@ -50,8 +51,14 @@ pub use display::{
     ArrowDisplay, DisplayOptions, DisplayStyle, concise_arrow_type_label, format_arrow_cell,
 };
 pub use dram_table::DramTable;
+pub use excel::{
+    EXCEL_EMBEDDED_ARROW_SCHEMA_PATH, clean_excel_storage_uri, decode_excel_batches,
+    decode_excel_bytes_to_batches, encode_batches_to_excel_bytes, encode_excel_batches,
+    excel_serial_to_timestamp_ns, list_excel_sheets, read_excel_schema,
+    resolve_excel_sheet_from_uri, timestamp_ns_to_excel_serial,
+};
 pub use formats::{
-    ArrowIpcTable, AvroTable, CsvTable, IcebergFormatTable, JsonLinesTable, JsonTable,
+    ArrowIpcTable, AvroTable, CsvTable, ExcelTable, IcebergFormatTable, JsonLinesTable, JsonTable,
     ParquetTable, TsvTable, UriFormatEngine, is_not_found_error,
 };
 pub use io_modes::{
@@ -75,11 +82,13 @@ pub use parallel::{
 };
 pub use schema_ops::{
     SchemaAlignmentResult, align_existing_batch_to_schema, cast_column_smart,
-    cast_column_smart_with_field, coalesce_nulls_for_field, create_missing_column_fill,
+    cast_column_smart_with_field, coalesce_nulls_for_field, compact_batch_schema_metadata_65kb,
+    compact_schema_metadata_65kb, compact_schema_metadata_with_budget, create_missing_column_fill,
     delete_record_batch_where, deserialize_arrow_schema_json, evolve_and_align_batch,
     resolve_column_index, resolve_fields_slice_index, resolve_projection_indices,
-    resolve_struct_field_index, serialize_arrow_schema_json, to_snake_case,
-    update_record_batch_where, upgrade_batch_timestamps_to_ns, upgrade_schema_timestamps_to_ns,
+    resolve_struct_field_index, schema_total_metadata_bytes, serialize_arrow_schema_json,
+    to_snake_case, update_record_batch_where, upgrade_batch_timestamps_to_ns,
+    upgrade_schema_timestamps_to_ns,
 };
 pub use typed_iter::{
     ArrowBatchExt, ArrowBatchesExt, BaseArrowRecord, BatchTypedIter, TableIterator, TableStream,
@@ -403,6 +412,7 @@ impl_base_table_for_uri_wrapper!(JsonLinesTable, TableFormat::JsonLines);
 impl_base_table_for_uri_wrapper!(CsvTable, TableFormat::Csv);
 impl_base_table_for_uri_wrapper!(TsvTable, TableFormat::Tsv);
 impl_base_table_for_uri_wrapper!(AvroTable, TableFormat::Avro);
+impl_base_table_for_uri_wrapper!(ExcelTable, TableFormat::Excel);
 
 #[async_trait]
 impl BaseTable for DramTable {
@@ -506,7 +516,7 @@ impl BaseTable for IcebergFormatTable {
     }
 }
 
-/// Unified polymorphic `Table` enum dispatching across all 9 structured table backends without
+/// Unified polymorphic `Table` enum dispatching across all 10 structured table backends without
 /// dynamic vtable allocation overhead while implementing [`BaseTable`].
 #[derive(Debug, Clone)]
 pub enum Table {
@@ -519,6 +529,7 @@ pub enum Table {
     Csv(CsvTable),
     Tsv(TsvTable),
     Avro(AvroTable),
+    Excel(ExcelTable),
 }
 
 impl Table {
@@ -539,9 +550,15 @@ impl Table {
             return Self::open_with_format(u, fmt);
         }
 
-        // Bare `.zip` archive without `#fragment` or `?entry=`: inspect archive root entries!
+        // Bare `.zip` archive without `#fragment` or `?entry=`: inspect archive root entries
+        // (and disambiguate OOXML Excel `.xlsx`/`.xlsm` workbooks renamed to `.zip`!).
         if crate::compression::ZipUriSpec::parse_from_uri(&u)?.is_none() {
             if let Some(root_spec) = crate::compression::ZipUriSpec::from_archive_root(&u)? {
+                if let Ok(raw) = root_spec.archive_uri.read_bytes().await {
+                    if crate::media::is_ooxml_excel_zip_bytes(&raw) {
+                        return Self::open_file(u, TableFormat::Excel);
+                    }
+                }
                 let mut found_files = Vec::new();
                 if let Ok(mut st) = crate::compression::zip_list_entries(&root_spec, true).await {
                     while let Some(Ok(child)) = st.next().await {
@@ -612,6 +629,7 @@ impl Table {
             TableFormat::Csv => Ok(Self::Csv(CsvTable::open(uri))),
             TableFormat::Tsv => Ok(Self::Tsv(TsvTable::open(uri))),
             TableFormat::Avro => Ok(Self::Avro(AvroTable::open(uri))),
+            TableFormat::Excel => Ok(Self::Excel(ExcelTable::open(uri))),
         }
     }
 
@@ -630,6 +648,7 @@ impl Table {
             TableFormat::Csv => Ok(Self::Csv(CsvTable::open_folder(uri))),
             TableFormat::Tsv => Ok(Self::Tsv(TsvTable::open_folder(uri))),
             TableFormat::Avro => Ok(Self::Avro(AvroTable::open_folder(uri))),
+            TableFormat::Excel => Ok(Self::Excel(ExcelTable::open_folder(uri))),
         }
     }
 
@@ -643,6 +662,7 @@ impl Table {
             TableFormat::Csv => Ok(Self::Csv(CsvTable::open_file(uri))),
             TableFormat::Tsv => Ok(Self::Tsv(TsvTable::open_file(uri))),
             TableFormat::Avro => Ok(Self::Avro(AvroTable::open_file(uri))),
+            TableFormat::Excel => Ok(Self::Excel(ExcelTable::open_file(uri))),
             TableFormat::Iceberg | TableFormat::Dram => Self::open_with_format(uri, format),
         }
     }
@@ -680,6 +700,7 @@ impl Table {
             Self::Csv(t) => t,
             Self::Tsv(t) => t,
             Self::Avro(t) => t,
+            Self::Excel(t) => t,
         }
     }
 }

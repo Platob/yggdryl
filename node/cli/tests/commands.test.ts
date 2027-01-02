@@ -869,4 +869,259 @@ console.log(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { strategy: "direct-
       params: { uri: "dram://fast_table" },
     });
   });
+
+  it("executes all 12 yggdryl fs subcommands (ls, glob, cat CP-1252, put, cp, mv, rm, stat <65 KB headers, hash, compress, decompress, zip)", async () => {
+    const h = createTestHarness();
+    h.transport.on("fs.ls", () => ({ entries: [{ uri: "s3://lake/a.parquet", size_bytes: 2048 }] }));
+    h.transport.on("fs.glob", () => ({ matches: ["s3://lake/a.parquet"] }));
+    h.transport.on("fs.cat", () => ({
+      uri: "./legacy.txt",
+      text: "Smart\x93Quotes\x94 \x80100",
+      byte_length: 18,
+      media_type: "text/plain",
+      xxh3_64: "deadbeef01020304",
+    }));
+    h.transport.on("fs.put", () => ({ uri: "s3://lake/note.txt", bytes_written: 12, xxh3_64: "cafebabe" }));
+    h.transport.on("fs.cp", () => ({ source: "./a", target: "s3://lake/a", files_copied: 3, bytes_copied: 8192 }));
+    h.transport.on("fs.mv", () => ({ source: "./a", target: "./b", moved: true }));
+    h.transport.on("fs.rm", () => ({ uri: "./b", deleted: true }));
+    h.transport.on("fs.stat", () => ({
+      uri: "s3://lake/a.parquet",
+      exists: true,
+      media_type: "application/vnd.apache.parquet",
+      byte_length: 4096,
+      xxh3_64: "1122334455667788",
+      headers: { "content-type": "application/vnd.apache.parquet", etag: "\"abc\"" },
+    }));
+    h.transport.on("fs.hash", () => ({
+      uri: "./weights.gguf",
+      xxh3_64: "0123456789abcdef",
+      xxh3_128: "0123456789abcdef0123456789abcdef",
+      bytes: 1048576,
+    }));
+
+    expect(await h.exec("fs", "ls", "s3://lake/", "-r")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.ls");
+    expect(h.stdout).toContain("s3://lake/a.parquet");
+
+    expect(await h.exec("fs", "glob", "s3://lake/**/*.parquet")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.glob");
+
+    h.clearOutput();
+    expect(await h.exec("fs", "cat", "./legacy.txt", "--max-bytes", "4096")).toBe(0);
+    expect(h.stdout).toContain("Smart\u201CQuotes\u201D \u20AC100");
+
+    h.clearOutput();
+    expect(await h.exec("fs", "put", "s3://lake/note.txt", "-c", "hello lake")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.put");
+    expect(h.stdout).toContain("cafebabe");
+
+    expect(await h.exec("fs", "cp", "./a", "s3://lake/a", "-r")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.cp");
+
+    expect(await h.exec("fs", "mv", "./a", "./b")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.mv");
+
+    expect(await h.exec("fs", "rm", "./b", "-r")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.rm");
+
+    h.clearOutput();
+    expect(await h.exec("fs", "stat", "s3://lake/a.parquet")).toBe(0);
+    expect(h.stdout).toContain("application/vnd.apache.parquet");
+    expect(h.stdout).toContain("etag");
+
+    h.clearOutput();
+    expect(await h.exec("fs", "hash", "./weights.gguf", "--seed", "42")).toBe(0);
+    expect(h.transport.calls.at(-1)?.params["seed"]).toBe(42);
+    expect(h.stdout).toContain("0123456789abcdef0123456789abcdef");
+
+    expect(await h.exec("fs", "compress", "./a.jsonl", "./a.jsonl.zst", "--codec", "zstd")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.compress");
+
+    expect(await h.exec("fs", "decompress", "./a.jsonl.zst", "./a.jsonl")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.decompress");
+
+    expect(await h.exec("fs", "zip", "list", "./archive.zip")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.zip");
+  });
+
+  it("executes all yggdryl table subcommands including Excel --sheet and table compact, plus URI-SQL DML & --install-duckdb-ext", async () => {
+    const h = createTestHarness();
+    h.transport.on("table.read", () => ({
+      rows: [{ quarter: "Q1", revenue: 125000 }],
+    }));
+    h.transport.on("table.compact", () => ({
+      uri: "./lake/events",
+      files_written: 2,
+    }));
+
+    expect(
+      await h.exec("table", "head", "./finance.xlsx", "--format", "excel", "--sheet", "Revenue", "--limit", "5"),
+    ).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.read");
+    expect(h.transport.calls.at(-1)?.params["sheet"]).toBe("Revenue");
+    expect(h.stdout).toContain("125000");
+
+    expect(
+      await h.exec("table", "write", "./finance.xlsx", "--sheet", "Summary", "--input", '[{"ok":true}]', "--mode", "overwrite"),
+    ).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.write");
+    expect(h.transport.calls.at(-1)?.params["sheet"]).toBe("Summary");
+
+    expect(
+      await h.exec("table", "convert", "./finance.xlsx", "./revenue.parquet", "--source-sheet", "Revenue"),
+    ).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.convert");
+    expect(h.transport.calls.at(-1)?.params["source_sheet"]).toBe("Revenue");
+
+    expect(await h.exec("table", "schema", "./finance.xlsx", "--sheet", "Revenue")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.schema");
+
+    expect(await h.exec("table", "stats", "./finance.xlsx", "--sheet", "Revenue")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.stats");
+
+    h.clearOutput();
+    expect(await h.exec("table", "compact", "./lake/events", "--chunk-rows", "131072")).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("table.compact");
+    expect(h.transport.calls.at(-1)?.params["target_chunk_rows"]).toBe(131072);
+    expect(h.stdout).toContain("2 file(s) written");
+
+    // URI-native SQL DML (MERGE INTO) without --bind or --out
+    h.transport.on("sql.query", () => ({
+      dml: true,
+      target_uri: "./mart_revenue.parquet",
+      mode: "merge_by",
+      rows_affected: 18,
+      write_report: { rows_written: 18, bytes_written: 4096 },
+    }));
+    h.clearOutput();
+    expect(
+      await h.exec(
+        "sql",
+        "MERGE INTO './mart_revenue.parquet' AS m USING './staging.arrow' AS s ON m.id = s.id WHEN MATCHED THEN UPDATE SET * WHEN NOT MATCHED THEN INSERT *",
+      ),
+    ).toBe(0);
+    expect(h.stdout).toContain("./mart_revenue.parquet");
+    expect(h.stdout).toContain("18 row(s) affected");
+
+    // DuckDB extension installation info
+    h.clearOutput();
+    expect(await h.exec("sql", "--install-duckdb-ext")).toBe(0);
+    expect(h.stdout).toContain("yggdryl_scan");
+    expect(h.stdout).toContain("yggdryl docs show duckdb-ext");
+  });
+
+  it("executes aws iam (CRUD + interactive ensure-permissions [y/N]), aws sso (PKCE loopback redirect), aws bedrock, and models list --provider", async () => {
+    const { startLoopbackOidcRedirectServer } = await import("../src/commands/cloud-runtime.js");
+    const { shouldRouteModelsListToDaemon } = await import("../src/server/wasm-interop.js");
+
+    // 1. Verify AWS models.list daemon routing heuristic
+    expect(shouldRouteModelsListToDaemon({ provider: "aws" }, {})).toBe(true);
+    expect(shouldRouteModelsListToDaemon({ provider: "bedrock" }, {})).toBe(true);
+    expect(shouldRouteModelsListToDaemon({ provider: "sagemaker" }, {})).toBe(true);
+    expect(shouldRouteModelsListToDaemon({ provider: "local" }, { AWS_ACCESS_KEY_ID: "AKIA..." })).toBe(false);
+    expect(shouldRouteModelsListToDaemon({}, { AWS_PROFILE: "prod" })).toBe(true);
+
+    // 2. Verify live OIDC PKCE loopback HTTP redirect listener
+    const loopback = await startLoopbackOidcRedirectServer({ expectedState: "csrf-123" });
+    const cbPromise = loopback.waitForCallback();
+    const cbResp = await fetch(`${loopback.redirectUri}?code=auth_code_xyz&state=csrf-123`);
+    expect(cbResp.status).toBe(200);
+    expect(await cbResp.text()).toContain("Yggdryl AWS SSO Authenticated");
+    const captured = await cbPromise;
+    expect(captured).toEqual({ code: "auth_code_xyz", state: "csrf-123" });
+
+    // 3. Verify aws iam commands + ensure-permissions interactive decline & confirm
+    const hDecline = createTestHarness({ stdin: "n\n", isTTY: true });
+    hDecline.transport.on("aws.iam", (p) => ({
+      principal: "arn:aws:iam::123456789012:user/dev",
+      target_type: "user",
+      policy_name: "YggdrylRuntimePermissions",
+      missing_actions: ["bedrock:ListFoundationModels", "s3tables:ListTableBuckets"],
+      diff: "+ bedrock:ListFoundationModels\n+ s3tables:ListTableBuckets",
+      applied: Boolean(p["apply"]),
+    }));
+    expect(await hDecline.exec("aws", "iam", "ensure-permissions")).toBe(0);
+    expect(hDecline.transport.calls).toHaveLength(1);
+    expect(hDecline.transport.calls[0]?.params["apply"]).toBe(false);
+    expect(hDecline.stdout).toContain("Aborted");
+
+    const hConfirm = createTestHarness({ stdin: "y\n", isTTY: true });
+    hConfirm.transport.on("aws.iam", (p) => ({
+      principal: "arn:aws:iam::123456789012:user/dev",
+      target_type: "user",
+      policy_name: "YggdrylRuntimePermissions",
+      diff: "+ bedrock:InvokeModel",
+      applied: Boolean(p["apply"]),
+    }));
+    expect(await hConfirm.exec("aws", "iam", "ensure-permissions", "--extra-buckets", "lake-a,lake-b")).toBe(0);
+    expect(hConfirm.transport.calls).toHaveLength(2);
+    expect(hConfirm.transport.calls[0]?.params["apply"]).toBe(false);
+    expect(hConfirm.transport.calls[1]?.params["apply"]).toBe(true);
+    expect(hConfirm.transport.calls[1]?.params["extra_buckets"]).toEqual(["lake-a", "lake-b"]);
+    expect(hConfirm.stdout).toContain("Applied IAM policy");
+
+    // 4. Verify IAM CRUD, SSO login/accounts/roles/assume-role, Bedrock models/test, and models list --provider aws
+    const h = createTestHarness();
+    expect(await h.exec("aws", "iam", "whoami")).toBe(0);
+    expect(h.transport.calls.at(-1)?.params["action"]).toBe("whoami");
+
+    expect(await h.exec("aws", "iam", "users", "create", "alice")).toBe(0);
+    expect(h.transport.calls.at(-1)?.params).toMatchObject({ action: "create-user", user_name: "alice" });
+
+    expect(await h.exec("aws", "iam", "roles", "list")).toBe(0);
+    expect(h.transport.calls.at(-1)?.params["action"]).toBe("list-roles");
+
+    expect(
+      await h.exec("aws", "sso", "login", "--start-url", "https://org.awsapps.com/start", "--sso-region", "us-east-1", "--no-browser"),
+    ).toBe(0);
+    expect(h.transport.calls.at(-1)?.method).toBe("aws.sso");
+    expect(h.transport.calls.at(-1)?.params).toMatchObject({
+      action: "login",
+      start_url: "https://org.awsapps.com/start",
+      sso_region: "us-east-1",
+      open_browser: false,
+    });
+
+    expect(await h.exec("aws", "sso", "accounts")).toBe(0);
+    expect(await h.exec("aws", "sso", "roles", "--account-id", "123456789012")).toBe(0);
+    expect(await h.exec("aws", "sso", "assume-role", "--role-arn", "arn:aws:iam::123456789012:role/Admin")).toBe(0);
+
+    h.transport.on("aws.bedrock", (p) => {
+      if (p["action"] === "test") {
+        return { model_id: "amazon.nova-micro-v1:0", output: "Bedrock live!", latency_ms: 142 };
+      }
+      return {
+        models: [{ model_id: "amazon.nova-micro-v1:0", provider_name: "Amazon", model_name: "Nova Micro" }],
+        profiles: [{ inference_profile_id: "us.anthropic.claude-3-5-haiku-20241022-v1:0", name: "US Claude Haiku" }],
+        sagemaker_endpoints: [{ endpoint_name: "yggdryl-qwen-ep", endpoint_status: "InService" }],
+      };
+    });
+
+    h.clearOutput();
+    expect(await h.exec("aws", "bedrock", "models")).toBe(0);
+    expect(h.stdout).toContain("amazon.nova-micro-v1:0");
+    expect(h.stdout).toContain("us.anthropic.claude-3-5-haiku-20241022-v1:0");
+    expect(h.stdout).toContain("yggdryl-qwen-ep");
+
+    h.clearOutput();
+    expect(await h.exec("aws", "bedrock", "test")).toBe(0);
+    expect(h.stdout).toContain("Bedrock live!");
+
+    h.transport.on("models.list", (p) => ({
+      models: [
+        {
+          id: "amazon.nova-micro-v1:0",
+          family: "nova",
+          provider: String(p["provider"] ?? "aws"),
+          location: { kind: "aws_bedrock" },
+          maxContext: 128000,
+        },
+      ],
+    }));
+    h.clearOutput();
+    expect(await h.exec("models", "list", "--provider", "aws")).toBe(0);
+    expect(h.transport.calls.at(-1)?.params["provider"]).toBe("aws");
+    expect(h.stdout).toContain("AWS Bedrock");
+  });
 });

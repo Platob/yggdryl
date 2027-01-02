@@ -30,6 +30,7 @@ pub mod source;
 pub mod table;
 pub mod uri;
 pub mod uuid_ext;
+pub mod xxhash;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, RwLock};

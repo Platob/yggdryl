@@ -32,11 +32,15 @@ use yggdryl::table::{
     resolve_column_index, to_snake_case,
 };
 use yggdryl::uri::{BaseURI, URI};
+use arrow_array::TimestampNanosecondArray;
+use arrow_schema::TimeUnit;
 use yggdryl::uuid_ext::{
     ARROW_UUID_EXT_NAME, arrow_array_to_uuids, arrow_uuid_field, extract_uuid_v7_timestamp_ns,
-    is_arrow_uuid_field, parse_uuid_flexible, uuid_v7_from_timestamp_ns, uuid_v7_now,
+    hash_arrow_rows_to_event_uuids, is_arrow_uuid_field, parse_uuid_flexible, uuid_for_event,
+    uuid_for_event_now, uuid_v7_from_timestamp_ns, uuid_v7_from_ts_and_xxh3, uuid_v7_now,
     uuids_to_arrow_array,
 };
+use yggdryl::xxhash::xxh3_128;
 
 struct DummyLlm {
     spec: RwLock<ModelSpec>,
@@ -371,3 +375,124 @@ async fn test_table_iterator_type_inference_streaming_autocast_and_non_existent_
     let mini_rows: Vec<Mini> = single_batch.to_vec_as().unwrap();
     assert_eq!(mini_rows[0].order_id, 77);
 }
+
+#[test]
+fn test_uuid_v7_from_ts_and_xxh3_event_addressing_and_arrow_row_uuids() {
+    let ts_ns_1 = 1_735_776_000_456_789_000i64;
+    let ts_ns_2 = 1_735_776_000_456_999_000i64;
+    let digest = xxh3_128(b"order:9001:paid");
+
+    let id_a = uuid_v7_from_ts_and_xxh3(ts_ns_1, digest);
+    let id_b = uuid_v7_from_ts_and_xxh3(ts_ns_1, digest);
+    let id_later = uuid_v7_from_ts_and_xxh3(ts_ns_2, digest);
+    assert_eq!(id_a, id_b, "identical (timestamp_ns, hash128) must be deterministic");
+    assert_eq!(id_a.get_version_num(), 7);
+    assert!(
+        id_later > id_a,
+        "later sub-millisecond timestamp must sort strictly after earlier timestamp"
+    );
+
+    // Sub-millisecond timestamp extraction (~244 ns precision per RFC 9562 §6.2 Method 3)
+    let recovered = extract_uuid_v7_timestamp_ns(&id_a).expect("UUIDv7 timestamp");
+    assert!(
+        (recovered - ts_ns_1).abs() <= 250,
+        "recovered timestamp {recovered} must be within ~244 ns of {ts_ns_1}"
+    );
+
+    // Verify 62-bit payload matches `(hash128 as u64) ^ ((hash128 >> 64) as u64)` with 0b10 variant
+    let folded = (digest as u64) ^ ((digest >> 64) as u64);
+    let mut lo = [0u8; 8];
+    lo.copy_from_slice(&id_a.as_bytes()[8..16]);
+    let actual_var_and_payload = u64::from_be_bytes(lo);
+    assert_eq!(actual_var_and_payload >> 62, 0b10);
+    assert_eq!(
+        actual_var_and_payload & 0x3FFF_FFFF_FFFF_FFFF,
+        folded & 0x3FFF_FFFF_FFFF_FFFF
+    );
+
+    // `uuid_for_event`: domain + 0xff + payload prevents prefix collisions & supports >256B payloads
+    let ev1 = uuid_for_event(ts_ns_1, "ab", b"c");
+    let ev2 = uuid_for_event(ts_ns_1, "a", b"bc");
+    assert_ne!(ev1, ev2, "0xff domain separator must prevent domain/payload boundary collisions");
+
+    let large_payload: Vec<u8> = (0..1024).map(|i| (i * 19) as u8).collect();
+    let mut manual_concat = Vec::with_capacity(6 + 1 + large_payload.len());
+    manual_concat.extend_from_slice(b"ledger");
+    manual_concat.push(0xFF);
+    manual_concat.extend_from_slice(&large_payload);
+    let ev_large = uuid_for_event(ts_ns_1, "ledger", &large_payload);
+    assert_eq!(
+        ev_large,
+        uuid_v7_from_ts_and_xxh3(ts_ns_1, xxh3_128(&manual_concat))
+    );
+
+    // `uuid_for_event_now`: strictly monotonic even with identical domain & payload
+    let mut seq = Vec::with_capacity(64);
+    for _ in 0..64 {
+        seq.push(uuid_for_event_now("telemetry", b"heartbeat"));
+    }
+    for pair in seq.windows(2) {
+        assert!(pair[1] > pair[0]);
+    }
+
+    // `hash_arrow_rows_to_event_uuids` over an Arrow `RecordBatch` (3-pass `ts_col` & `key_cols`)
+    let schema = Arc::new(Schema::new(vec![
+        Field::new(
+            "EventTs",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("OrderId", DataType::Int64, false),
+        Field::new("Region", DataType::Utf8, true),
+        Field::new("Note", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(
+                TimestampNanosecondArray::from(vec![Some(ts_ns_1), Some(ts_ns_2), Some(ts_ns_1)])
+                    .with_timezone("UTC"),
+            ),
+            Arc::new(Int64Array::from(vec![101, 102, 101])),
+            Arc::new(StringArray::from(vec![Some("eu"), Some("us"), Some("eu")])),
+            Arc::new(StringArray::from(vec![
+                Some("first note"),
+                Some("second note"),
+                Some("ignored non-key note"),
+            ])),
+        ],
+    )
+    .unwrap();
+
+    let keys = ["order_id".to_string(), "REGION".to_string()];
+    let uuid_col_1 =
+        hash_arrow_rows_to_event_uuids(&batch, Some("event_ts"), Some(&keys), "orders").unwrap();
+    let uuid_col_2 =
+        hash_arrow_rows_to_event_uuids(&batch, Some("EVENT-TS"), Some(&keys), "orders").unwrap();
+    assert_eq!(uuid_col_1, uuid_col_2);
+
+    let uuids = arrow_array_to_uuids(&uuid_col_1);
+    assert_eq!(uuids.len(), 3);
+    let u0 = uuids[0].unwrap();
+    let u1 = uuids[1].unwrap();
+    let u2 = uuids[2].unwrap();
+    assert_eq!(u0, u2, "rows 0 and 2 share timestamp and key_cols so event UUIDs must match");
+    assert!(u1 > u0, "row 1 has later timestamp so its UUIDv7 must sort after row 0");
+
+    // Different domain produces distinct content-addressed UUIDs for identical rows
+    let other_domain =
+        hash_arrow_rows_to_event_uuids(&batch, Some("event_ts"), Some(&keys), "invoices").unwrap();
+    assert_ne!(
+        arrow_array_to_uuids(&other_domain)[0],
+        Some(u0)
+    );
+
+    // `ts_col: None` stamps each row via `monotonic_now_ns()` in strictly ascending order
+    let now_uuids_arr = hash_arrow_rows_to_event_uuids(&batch, None, None, "audit").unwrap();
+    let now_uuids: Vec<Uuid> = arrow_array_to_uuids(&now_uuids_arr)
+        .into_iter()
+        .map(|u| u.unwrap())
+        .collect();
+    assert!(now_uuids[1] > now_uuids[0] && now_uuids[2] > now_uuids[1]);
+}
+

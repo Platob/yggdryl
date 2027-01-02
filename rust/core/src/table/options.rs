@@ -34,6 +34,8 @@ pub enum TableFormat {
     Tsv,
     /// Apache Avro Object Container File (`Obj\x01`, `.avro`) or multi-part Avro folder.
     Avro,
+    /// Microsoft Excel OpenXML Workbook (`.xlsx`, `.xlsm`) or multi-part Excel folder.
+    Excel,
 }
 
 impl TableFormat {
@@ -48,6 +50,7 @@ impl TableFormat {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Avro => "avro",
+            Self::Excel => "excel",
         }
     }
 
@@ -61,6 +64,7 @@ impl TableFormat {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Avro => "avro",
+            Self::Excel => "xlsx",
         }
     }
 
@@ -85,6 +89,7 @@ impl TableFormat {
             Self::Csv => lower.ends_with(".csv"),
             Self::Tsv => lower.ends_with(".tsv") || lower.ends_with(".tab"),
             Self::Avro => lower.ends_with(".avro"),
+            Self::Excel => lower.ends_with(".xlsx") || lower.ends_with(".xlsm"),
         }
     }
 
@@ -162,6 +167,7 @@ impl FromStr for TableFormat {
             "csv" => Ok(Self::Csv),
             "tsv" | "tab" => Ok(Self::Tsv),
             "avro" => Ok(Self::Avro),
+            "excel" | "xlsx" | "xlsm" | "spreadsheet" => Ok(Self::Excel),
             other => Err(Error::Config(format!("unknown TableFormat '{other}'"))),
         }
     }
@@ -515,6 +521,9 @@ pub struct FormatReadOptions {
     pub iceberg_snapshot_id: Option<i64>,
     /// Iceberg: 64-bit UTC nanosecond timestamp for `FOR TIMESTAMP AS OF` reads.
     pub iceberg_as_of_ns: Option<i64>,
+    /// Excel (`.xlsx`/`.xlsm`): optional target worksheet name (also addressable via `#SheetName` or `?sheet=SheetName`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excel_sheet: Option<String>,
 }
 
 impl Default for FormatReadOptions {
@@ -526,6 +535,7 @@ impl Default for FormatReadOptions {
             iceberg_branch: None,
             iceberg_snapshot_id: None,
             iceberg_as_of_ns: None,
+            excel_sheet: None,
         }
     }
 }
@@ -597,9 +607,15 @@ impl TableReadOptions {
         self.batch_size = batch_size.max(1);
         self
     }
+
+    pub fn with_excel_sheet(mut self, sheet: impl Into<String>) -> Self {
+        let s = sheet.into().trim().to_string();
+        self.format.excel_sheet = (!s.is_empty()).then_some(s);
+        self
+    }
 }
 
-/// Format-specialized write options (compression, pretty JSON, CSV headers, Iceberg branch, Parquet row groups).
+/// Format-specialized write options (compression, pretty JSON, CSV headers, Iceberg branch, Parquet row groups, Excel sheet).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FormatWriteOptions {
     /// Block/page or text-stream compression preference.
@@ -618,6 +634,9 @@ pub struct FormatWriteOptions {
     pub avro_block_rows: usize,
     /// Iceberg: target branch to append/commit to (default: `"main"`).
     pub iceberg_branch: Option<String>,
+    /// Excel (`.xlsx`/`.xlsm`): optional target worksheet name (default: `"Sheet1"` or `#SheetName` / `?sheet=SheetName`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excel_sheet: Option<String>,
 }
 
 impl Default for FormatWriteOptions {
@@ -631,6 +650,7 @@ impl Default for FormatWriteOptions {
             parquet_row_group_rows: 8192,
             avro_block_rows: 2048,
             iceberg_branch: None,
+            excel_sheet: None,
         }
     }
 }
@@ -740,6 +760,12 @@ impl TableWriteOptions {
 
     pub fn with_by(mut self, by: impl Into<BySelector>) -> Self {
         self.by = Some(by.into());
+        self
+    }
+
+    pub fn with_excel_sheet(mut self, sheet: impl Into<String>) -> Self {
+        let s = sheet.into().trim().to_string();
+        self.format.excel_sheet = (!s.is_empty()).then_some(s);
         self
     }
 }

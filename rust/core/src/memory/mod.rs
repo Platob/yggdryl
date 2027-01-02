@@ -18,7 +18,10 @@ pub use arrow_store::{
     MemoryRecord, MemoryRecordKind, MemoryRecordStream, TrainSplit, TrainingDatasetSummary,
     decode_arrow_ipc_bytes, encode_arrow_ipc_bytes, encode_records_to_batch, memory_arrow_schema,
 };
-pub use dram::{DramConfig, DramPool, DramStats, GcReport, MemoryTier};
+pub use dram::{
+    DefragReport, DramConfig, DramPool, DramStats, GcReport, MemoryTier, YGGDRAM_REMOTE_MAGIC,
+    decode_remote_spill_frame, encode_remote_spill_frame,
+};
 pub use ledger::{
     AdmissionOutcome, AdmissionRequest, AdmittedReservation, CacheCategory, CommittedCategory,
     LedgerEntry, LedgerEntryKind, MemoryLedger, MemoryLimits,

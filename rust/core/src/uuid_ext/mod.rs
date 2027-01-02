@@ -18,15 +18,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::builder::{FixedSizeBinaryBuilder, StringBuilder};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray,
-    LargeStringArray, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayRef, BinaryArray, Date32Array, Date64Array, FixedSizeBinaryArray, Int64Array,
+    LargeBinaryArray, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt64Array,
 };
 use arrow_schema::{DataType, Field};
 use uuid::Uuid;
 
 use crate::error::{Error, Result};
-use crate::iceberg::{NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, monotonic_now_ns, normalize_to_nanos};
+use crate::expr::parse_str_timestamp_ns;
+use crate::iceberg::{
+    NANOS_PER_DAY, NANOS_PER_MICRO, NANOS_PER_MILLI, NANOS_PER_SEC, monotonic_now_ns,
+    normalize_to_nanos,
+};
+use crate::table::resolve_column_index;
+use crate::xxhash::{Xxh3StreamHasher, hash_record_batch_rows_xxh3, xxh3_64, xxh3_128};
 
 /// Official Apache Arrow canonical extension type name for 128-bit UUIDs (`FixedSizeBinary(16)`).
 pub const ARROW_UUID_EXT_NAME: &str = "arrow.uuid";
@@ -370,3 +376,159 @@ pub fn extract_uuid_at(col: &dyn Array, row: usize) -> Option<Uuid> {
     }
     None
 }
+
+// =============================================================================
+// Global Timestamp + XXH3 Content-Addressed Event UUIDv7 Identifiers
+// =============================================================================
+
+/// Constructs a time-ordered, content-addressed RFC 9562 **UUIDv7** combining a 64-bit UTC
+/// nanosecond timestamp (`timestamp_ns`) with a 128-bit XXH3 digest (`hash128`):
+/// - Bits `0..48`: 48-bit Unix epoch milliseconds (`unix_ts_ms`).
+/// - Bits `48..52`: version `0b0111` (`7`).
+/// - Bits `52..64`: 12-bit sub-millisecond nanosecond fraction (`rand_a` per RFC 9562 §6.2 Method 3,
+///   recoverable via [`extract_uuid_v7_timestamp_ns`] at ~244 ns resolution).
+/// - Bits `64..66`: RFC 9562 variant `0b10`.
+/// - Bits `66..128`: 62-bit content payload mixed from `(hash128 as u64) ^ ((hash128 >> 64) as u64)`.
+pub fn uuid_v7_from_ts_and_xxh3(timestamp_ns: i64, hash128: u128) -> Uuid {
+    let ns = normalize_to_nanos(timestamp_ns).max(0);
+    let folded = (hash128 as u64) ^ ((hash128 >> 64) as u64);
+    build_uuid_v7_from_ns_and_entropy(ns, folded)
+}
+
+/// Generates a deterministic, time-ordered RFC 9562 UUIDv7 event identifier by hashing
+/// `domain`, separator byte `0xff`, and `payload` with [`xxh3_128`] and combining with `timestamp_ns`.
+pub fn uuid_for_event(timestamp_ns: i64, domain: &str, payload: &[u8]) -> Uuid {
+    let dom_bytes = domain.as_bytes();
+    let total_len = dom_bytes
+        .len()
+        .saturating_add(1)
+        .saturating_add(payload.len());
+    let h128 = if total_len <= 256 {
+        let mut stack_buf = [0u8; 256];
+        let dlen = dom_bytes.len();
+        stack_buf[..dlen].copy_from_slice(dom_bytes);
+        stack_buf[dlen] = 0xFF;
+        stack_buf[dlen + 1..total_len].copy_from_slice(payload);
+        xxh3_128(&stack_buf[..total_len])
+    } else {
+        let mut hasher = Xxh3StreamHasher::new();
+        hasher.update(dom_bytes);
+        hasher.update(&[0xFF]);
+        hasher.update(payload);
+        hasher.finish_128()
+    };
+    uuid_v7_from_ts_and_xxh3(timestamp_ns, h128)
+}
+
+/// Generates a monotonically time-ordered, content-addressed RFC 9562 UUIDv7 event identifier
+/// stamped at [`monotonic_now_ns`].
+pub fn uuid_for_event_now(domain: &str, payload: &[u8]) -> Uuid {
+    uuid_for_event(monotonic_now_ns(), domain, payload)
+}
+
+/// Generates an Apache Arrow `arrow.uuid` (`FixedSizeBinary(16)`) column per row in `batch`,
+/// combining each row's 64-bit UTC nanosecond timestamp (extracted from `ts_col` via the 3-pass
+/// column resolver when `Some` and non-null, otherwise [`monotonic_now_ns`]) with its composite
+/// XXH3 row digest across `key_cols` (`None` = all columns) scoped to `domain`.
+pub fn hash_arrow_rows_to_event_uuids(
+    batch: &RecordBatch,
+    ts_col: Option<&str>,
+    key_cols: Option<&[String]>,
+    domain: &str,
+) -> Result<FixedSizeBinaryArray> {
+    let nrows = batch.num_rows();
+    let mut builder = FixedSizeBinaryBuilder::with_capacity(nrows, 16);
+    if nrows == 0 {
+        return Ok(builder.finish());
+    }
+
+    let resolved_ts_array: Option<(&str, &dyn Array)> = match ts_col {
+        Some(name) => {
+            let schema = batch.schema();
+            let idx = resolve_column_index(schema.as_ref(), name).ok_or_else(|| {
+                Error::Config(format!(
+                    "hash_arrow_rows_to_event_uuids: timestamp column '{name}' not found in schema (fields: [{}])",
+                    schema
+                        .fields()
+                        .iter()
+                        .map(|f| f.name().as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+            Some((name, batch.column(idx).as_ref()))
+        }
+        None => None,
+    };
+
+    let domain_seed = xxh3_64(domain.as_bytes());
+    let row_hashes = hash_record_batch_rows_xxh3(batch, key_cols, domain_seed)?;
+
+    for row in 0..nrows {
+        let ts_ns = match resolved_ts_array {
+            Some((col_name, arr)) => extract_row_timestamp_ns(arr, row, col_name)?,
+            None => monotonic_now_ns(),
+        };
+        let row_digest = row_hashes.value(row).to_le_bytes();
+        let event_uuid = uuid_for_event(ts_ns, domain, &row_digest);
+        builder
+            .append_value(event_uuid.as_bytes())
+            .expect("16-byte UUID fits FixedSizeBinary(16)");
+    }
+
+    Ok(builder.finish())
+}
+
+fn extract_row_timestamp_ns(col: &dyn Array, row: usize, col_name: &str) -> Result<i64> {
+    if col.is_null(row) {
+        return Ok(monotonic_now_ns());
+    }
+    if let Some(ts) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        return Ok(ts.value(row));
+    }
+    if let Some(ts) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+        return Ok(ts.value(row).saturating_mul(NANOS_PER_MICRO));
+    }
+    if let Some(ts) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        return Ok(ts.value(row).saturating_mul(NANOS_PER_MILLI));
+    }
+    if let Some(ts) = col.as_any().downcast_ref::<TimestampSecondArray>() {
+        return Ok(ts.value(row).saturating_mul(NANOS_PER_SEC));
+    }
+    if let Some(ia) = col.as_any().downcast_ref::<Int64Array>() {
+        return Ok(normalize_to_nanos(ia.value(row)));
+    }
+    if let Some(ua) = col.as_any().downcast_ref::<UInt64Array>() {
+        return Ok(normalize_to_nanos(ua.value(row).min(i64::MAX as u64) as i64));
+    }
+    if let Some(d32) = col.as_any().downcast_ref::<Date32Array>() {
+        return Ok((d32.value(row) as i64).saturating_mul(NANOS_PER_DAY));
+    }
+    if let Some(d64) = col.as_any().downcast_ref::<Date64Array>() {
+        return Ok(d64.value(row).saturating_mul(NANOS_PER_MILLI));
+    }
+    if let Some(sa) = col.as_any().downcast_ref::<StringArray>() {
+        let raw = sa.value(row);
+        return parse_str_timestamp_ns(raw).ok_or_else(|| {
+            Error::Config(format!(
+                "invalid timestamp string '{raw}' at row {row} of column '{col_name}'"
+            ))
+        });
+    }
+    if let Some(lsa) = col.as_any().downcast_ref::<LargeStringArray>() {
+        let raw = lsa.value(row);
+        return parse_str_timestamp_ns(raw).ok_or_else(|| {
+            Error::Config(format!(
+                "invalid timestamp string '{raw}' at row {row} of column '{col_name}'"
+            ))
+        });
+    }
+    if let Some(ns) = extract_uuid_at(col, row).and_then(|u| extract_uuid_v7_timestamp_ns(&u)) {
+        return Ok(ns);
+    }
+    Err(Error::Config(format!(
+        "unsupported timestamp column type {:?} for '{col_name}'",
+        col.data_type()
+    )))
+}
+

@@ -31,6 +31,11 @@ describe("Yggdryl built-in docs, shell completions & 6-section interactive TUI w
     }
 
     h.clearOutput();
+    expect(await h.exec("docs", "show", "duckdb-ext")).toBe(0);
+    expect(h.stdout).toContain("Yggdryl DuckDB Extension Guide");
+    expect(h.stdout).toContain("yggdryl_scan");
+
+    h.clearOutput();
     expect(await h.exec("docs", "nonexistent-topic")).toBe(1);
     expect(h.stderr).toContain("Unknown docs topic");
   });
@@ -45,6 +50,8 @@ describe("Yggdryl built-in docs, shell completions & 6-section interactive TUI w
       "models",
       "engine",
       "agents",
+      "fs",
+      "table",
       "data",
       "sql",
       "iceberg",
@@ -52,6 +59,7 @@ describe("Yggdryl built-in docs, shell completions & 6-section interactive TUI w
       "ai-memory",
       "dram",
       "connections",
+      "aws",
       "mcp",
       "docs",
       "completion",
@@ -72,6 +80,20 @@ describe("Yggdryl built-in docs, shell completions & 6-section interactive TUI w
 
     const [docHits] = completeWorkbenchInput("/docs ice");
     expect(docHits).toEqual(["iceberg"]);
+
+    const [duckDocHits] = completeWorkbenchInput("/docs duck");
+    expect(duckDocHits).toEqual(["duckdb-ext"]);
+
+    const [fsHits] = completeWorkbenchInput("/fs ha");
+    expect(fsHits).toEqual(["hash"]);
+
+    const [tableHits] = completeWorkbenchInput("/table com");
+    expect(tableHits).toEqual(["compact"]);
+
+    const [awsHits] = completeWorkbenchInput("/aws ");
+    expect(awsHits).toContain("iam");
+    expect(awsHits).toContain("sso");
+    expect(awsHits).toContain("bedrock");
 
     const [goalHits] = completeWorkbenchInput("/goal low_");
     expect(goalHits).toEqual(["low_latency", "low_cost"]);
@@ -122,6 +144,15 @@ describe("Yggdryl built-in docs, shell completions & 6-section interactive TUI w
 
     await dispatchWorkbenchInput(h.ctx, state, "/sql SELECT COUNT(*) FROM events");
     expect(h.transport.calls.at(-1)?.method).toBe("sql.query");
+
+    await dispatchWorkbenchInput(h.ctx, state, "/fs hash ./events.parquet");
+    expect(h.transport.calls.at(-1)?.method).toBe("fs.hash");
+
+    await dispatchWorkbenchInput(h.ctx, state, "/table compact ./events");
+    expect(h.transport.calls.at(-1)?.method).toBe("table.compact");
+
+    await dispatchWorkbenchInput(h.ctx, state, "/aws bedrock models");
+    expect(h.transport.calls.at(-1)?.method).toBe("aws.bedrock");
 
     await dispatchWorkbenchInput(h.ctx, state, "/flex");
     expect(h.transport.calls.at(-1)?.method).toBe("engine.flex");

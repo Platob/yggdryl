@@ -16,8 +16,11 @@ pub const DEFAULT_AWS_CREDENTIAL_TTL_NS: i64 = 15 * 60 * AWS_NANOS_PER_SEC;
 /// Default proactive refresh skew before credential expiration in nanoseconds (60 seconds).
 pub const DEFAULT_AWS_REFRESH_SKEW_NS: i64 = 60 * AWS_NANOS_PER_SEC;
 
+/// Default AWS region (`"eu-central-2"` Zurich).
+pub const DEFAULT_AWS_REGION: &str = "eu-central-2";
+
 /// Canonical AWS service identifier centralizing SigV4 signing names and endpoint prefixes
-/// across storage, AI model inference, catalogs, and STS credential exchange.
+/// across storage, AI model inference, IAM, SSO/OIDC, catalogs, and STS credential exchange.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AwsService {
@@ -33,8 +36,14 @@ pub enum AwsService {
     SageMaker,
     /// Amazon SageMaker Runtime inference (`runtime.sagemaker`, signed as `sagemaker`).
     SageMakerRuntime,
+    /// AWS Identity and Access Management (`iam`, global signing region `us-east-1`).
+    Iam,
     /// AWS Security Token Service (`sts`).
     Sts,
+    /// AWS IAM Identity Center / SSO Portal (`sso`).
+    Sso,
+    /// AWS IAM Identity Center OIDC token service (`sso-oauth` / `oidc`).
+    SsoOidc,
     /// AWS Glue Data Catalog / Iceberg REST (`glue`).
     Glue,
     /// Arbitrary / incoming AWS service (`signing_name`).
@@ -49,7 +58,10 @@ impl AwsService {
             Self::S3Tables => "s3tables",
             Self::Bedrock | Self::BedrockRuntime => "bedrock",
             Self::SageMaker | Self::SageMakerRuntime => "sagemaker",
+            Self::Iam => "iam",
             Self::Sts => "sts",
+            Self::Sso => "sso",
+            Self::SsoOidc => "sso-oauth",
             Self::Glue => "glue",
             Self::Custom(s) => s.as_str(),
         }
@@ -64,7 +76,10 @@ impl AwsService {
             Self::BedrockRuntime => "bedrock-runtime",
             Self::SageMaker => "api.sagemaker",
             Self::SageMakerRuntime => "runtime.sagemaker",
+            Self::Iam => "iam",
             Self::Sts => "sts",
+            Self::Sso => "portal.sso",
+            Self::SsoOidc => "oidc",
             Self::Glue => "glue",
             Self::Custom(s) => s.as_str(),
         }
@@ -79,7 +94,10 @@ impl AwsService {
             Self::BedrockRuntime => "bedrock-runtime",
             Self::SageMaker => "sagemaker",
             Self::SageMakerRuntime => "sagemaker-runtime",
+            Self::Iam => "iam",
             Self::Sts => "sts",
+            Self::Sso => "sso",
+            Self::SsoOidc => "sso-oidc",
             Self::Glue => "glue",
             Self::Custom(s) => s.as_str(),
         }
@@ -96,7 +114,10 @@ impl AwsService {
             "runtime.sagemaker" | "sagemaker-runtime" | "sagemaker_runtime" => {
                 Self::SageMakerRuntime
             }
+            "iam" => Self::Iam,
             "sts" => Self::Sts,
+            "sso" | "portal.sso" => Self::Sso,
+            "sso-oidc" | "sso_oidc" | "sso-oauth" | "oidc" => Self::SsoOidc,
             "glue" => Self::Glue,
             other => Self::Custom(other.to_string()),
         }
@@ -121,7 +142,7 @@ pub enum AwsBackend {
 }
 
 fn default_region() -> String {
-    "us-east-1".to_string()
+    DEFAULT_AWS_REGION.to_string()
 }
 
 fn default_s3_prefix() -> String {
@@ -140,14 +161,14 @@ const fn default_skew_ns() -> i64 {
     DEFAULT_AWS_REFRESH_SKEW_NS
 }
 
-/// Centralized settings for AWS credentials, profiles, TTL caching, S3 storage,
-/// Bedrock/SageMaker inference, Iceberg catalogs, and per-service endpoints.
+/// Centralized settings for AWS credentials, profiles, SSO/PKCE, STS AssumeRole, TTL caching,
+/// S3 storage, Bedrock/SageMaker inference, Iceberg catalogs, and per-service endpoints.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AwsConfig {
     /// Whether AWS cloud integration is enabled.
     pub enabled: bool,
-    /// Default AWS region (e.g. `"us-east-1"`).
+    /// Default AWS region (default: `"eu-central-2"`).
     #[serde(default = "default_region")]
     pub region: String,
     /// Explicit AWS access key ID (`AWS_ACCESS_KEY_ID`).
@@ -156,18 +177,32 @@ pub struct AwsConfig {
     pub secret_access_key: Option<String>,
     /// Optional AWS session token (`AWS_SESSION_TOKEN`).
     pub session_token: Option<String>,
-    /// Named shared AWS profile (`AWS_PROFILE`, e.g. `"default"`, `"prod"`).
+    /// Named shared AWS profile (`AWS_PROFILE`, e.g. `"default"`, `"yggdryl-key"`).
     pub profile: Option<String>,
     /// Optional override path to `~/.aws/credentials` (`AWS_SHARED_CREDENTIALS_FILE`).
     pub credentials_file: Option<PathBuf>,
     /// Optional override path to `~/.aws/config` (`AWS_CONFIG_FILE`).
     pub config_file: Option<PathBuf>,
-    /// Optional IAM role ARN for `AssumeRoleWithWebIdentity` (`AWS_ROLE_ARN`).
+    /// Optional IAM role ARN for `AssumeRole` or `AssumeRoleWithWebIdentity` (`AWS_ROLE_ARN`).
     pub role_arn: Option<String>,
     /// Optional session name for STS role assumption (`AWS_ROLE_SESSION_NAME`).
     pub role_session_name: Option<String>,
+    /// Optional STS `ExternalId` when assuming cross-account roles.
+    pub external_id: Option<String>,
     /// Optional OIDC/JWT web-identity token file (`AWS_WEB_IDENTITY_TOKEN_FILE`).
     pub web_identity_token_file: Option<PathBuf>,
+    /// Optional `[sso-session <name>]` reference in `~/.aws/config`.
+    pub sso_session: Option<String>,
+    /// Optional AWS IAM Identity Center start URL (`https://<org>.awsapps.com/start`).
+    pub sso_start_url: Option<String>,
+    /// Optional AWS IAM Identity Center home region (e.g. `"eu-central-1"`).
+    pub sso_region: Option<String>,
+    /// Optional 12-digit AWS account ID for SSO federation.
+    pub sso_account_id: Option<String>,
+    /// Optional AWS SSO permission-set role name.
+    pub sso_role_name: Option<String>,
+    /// Optional override directory for `~/.aws/sso/cache` (`YGGDRYL_AWS_SSO_CACHE_DIR`).
+    pub sso_cache_dir: Option<PathBuf>,
     /// Credential cache TTL in 64-bit nanoseconds (default: 15 minutes).
     #[serde(default = "default_ttl_ns")]
     pub credential_ttl_ns: i64,
@@ -190,7 +225,7 @@ pub struct AwsConfig {
     pub default_remote_model: String,
     /// Optional global custom endpoint override (LocalStack, MinIO, VPC endpoints, or mock tests).
     pub endpoint_override: Option<String>,
-    /// Optional per-service endpoint overrides (`"s3"`, `"bedrock"`, `"sts"`, `"glue"`, ...).
+    /// Optional per-service endpoint overrides (`"s3"`, `"iam"`, `"sso"`, `"sso-oidc"`, `"bedrock"`, `"sts"`, `"glue"`, ...).
     pub service_endpoints: BTreeMap<String, String>,
 }
 
@@ -202,7 +237,7 @@ impl Default for AwsConfig {
 
 impl AwsConfig {
     /// Builds an `AwsConfig` populated from process environment variables (`AWS_*`, `YGGDRYL_AWS_*`)
-    /// and standard `~/.aws/credentials` discovery.
+    /// and standard `~/.aws/credentials` & `~/.aws/config` discovery.
     pub fn from_env() -> Self {
         let env_non_empty = |key: &str| {
             std::env::var(key)
@@ -218,8 +253,16 @@ impl AwsConfig {
         let config_file = env_non_empty("AWS_CONFIG_FILE").map(PathBuf::from);
         let role_arn = env_non_empty("AWS_ROLE_ARN");
         let role_session_name = env_non_empty("AWS_ROLE_SESSION_NAME");
+        let external_id = env_non_empty("YGGDRYL_AWS_EXTERNAL_ID");
         let web_identity_token_file =
             env_non_empty("AWS_WEB_IDENTITY_TOKEN_FILE").map(PathBuf::from);
+        let sso_session = env_non_empty("YGGDRYL_AWS_SSO_SESSION");
+        let sso_start_url = env_non_empty("YGGDRYL_AWS_SSO_START_URL");
+        let sso_region = env_non_empty("YGGDRYL_AWS_SSO_REGION");
+        let sso_account_id = env_non_empty("YGGDRYL_AWS_SSO_ACCOUNT_ID");
+        let sso_role_name = env_non_empty("YGGDRYL_AWS_SSO_ROLE_NAME");
+        let sso_cache_dir = env_non_empty("YGGDRYL_AWS_SSO_CACHE_DIR").map(PathBuf::from);
+
         let region = env_non_empty("AWS_REGION")
             .or_else(|| env_non_empty("AWS_DEFAULT_REGION"))
             .unwrap_or_else(default_region);
@@ -239,10 +282,17 @@ impl AwsConfig {
             || env_non_empty("AWS_CONTAINER_CREDENTIALS_FULL_URI").is_some();
         let has_web_identity = role_arn.is_some() && web_identity_token_file.is_some();
         let default_creds_on_disk = crate::error::platform_home_dir()
-            .map(|h| h.join(".aws").join("credentials").exists())
+            .map(|h| {
+                let aws_dir = h.join(".aws");
+                aws_dir.join("credentials").exists() || aws_dir.join("config").exists()
+            })
             .unwrap_or(false);
-        let has_shared_profile =
-            profile.is_some() || credentials_file.is_some() || default_creds_on_disk;
+        let has_shared_profile = profile.is_some()
+            || credentials_file.is_some()
+            || config_file.is_some()
+            || sso_start_url.is_some()
+            || sso_session.is_some()
+            || default_creds_on_disk;
 
         let enabled = (access_key_id.is_some() && secret_access_key.is_some())
             || has_container_creds
@@ -255,12 +305,33 @@ impl AwsConfig {
         if let Some(s3_ep) = env_non_empty("AWS_ENDPOINT_URL_S3") {
             service_endpoints.insert("s3".to_string(), s3_ep);
         }
+        if let Some(s3t_ep) = env_non_empty("AWS_ENDPOINT_URL_S3TABLES") {
+            service_endpoints.insert("s3tables".to_string(), s3t_ep);
+        }
         if let Some(br_ep) = env_non_empty("AWS_ENDPOINT_URL_BEDROCK_RUNTIME") {
             service_endpoints.insert("bedrock-runtime".to_string(), br_ep.clone());
             service_endpoints.insert("bedrock".to_string(), br_ep);
         }
+        if let Some(brc_ep) = env_non_empty("AWS_ENDPOINT_URL_BEDROCK") {
+            service_endpoints.insert("bedrock".to_string(), brc_ep);
+        }
+        if let Some(sm_ep) = env_non_empty("AWS_ENDPOINT_URL_SAGEMAKER") {
+            service_endpoints.insert("sagemaker".to_string(), sm_ep);
+        }
+        if let Some(smr_ep) = env_non_empty("AWS_ENDPOINT_URL_SAGEMAKER_RUNTIME") {
+            service_endpoints.insert("sagemaker-runtime".to_string(), smr_ep);
+        }
+        if let Some(iam_ep) = env_non_empty("AWS_ENDPOINT_URL_IAM") {
+            service_endpoints.insert("iam".to_string(), iam_ep);
+        }
         if let Some(sts_ep) = env_non_empty("AWS_ENDPOINT_URL_STS") {
             service_endpoints.insert("sts".to_string(), sts_ep);
+        }
+        if let Some(sso_ep) = env_non_empty("AWS_ENDPOINT_URL_SSO") {
+            service_endpoints.insert("sso".to_string(), sso_ep);
+        }
+        if let Some(oidc_ep) = env_non_empty("AWS_ENDPOINT_URL_SSO_OIDC") {
+            service_endpoints.insert("sso-oidc".to_string(), oidc_ep);
         }
 
         Self {
@@ -274,7 +345,14 @@ impl AwsConfig {
             config_file,
             role_arn,
             role_session_name,
+            external_id,
             web_identity_token_file,
+            sso_session,
+            sso_start_url,
+            sso_region,
+            sso_account_id,
+            sso_role_name,
+            sso_cache_dir,
             credential_ttl_ns: ttl_secs
                 .map(|s| s.saturating_mul(AWS_NANOS_PER_SEC))
                 .unwrap_or(DEFAULT_AWS_CREDENTIAL_TTL_NS),
@@ -316,6 +394,20 @@ impl AwsConfig {
         crate::error::platform_home_dir().map(|h| h.join(".aws").join("config"))
     }
 
+    /// Returns the path to the AWS SSO token cache directory (`~/.aws/sso/cache` by default).
+    pub fn resolved_sso_cache_dir(&self) -> Option<PathBuf> {
+        if let Some(p) = &self.sso_cache_dir {
+            return Some(p.clone());
+        }
+        if let Ok(env_dir) = std::env::var("YGGDRYL_AWS_SSO_CACHE_DIR") {
+            let trimmed = env_dir.trim();
+            if !trimmed.is_empty() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        crate::error::platform_home_dir().map(|h| h.join(".aws").join("sso").join("cache"))
+    }
+
     /// Active AWS profile name (`config.profile`, `AWS_PROFILE`, or `"default"`).
     pub fn effective_profile(&self) -> &str {
         self.profile
@@ -328,6 +420,8 @@ impl AwsConfig {
     pub fn has_credential_source(&self) -> bool {
         (self.access_key_id.is_some() && self.secret_access_key.is_some())
             || (self.role_arn.is_some() && self.web_identity_token_file.is_some())
+            || self.sso_start_url.is_some()
+            || self.sso_session.is_some()
             || self.allow_imds
             || std::env::var("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI")
                 .ok()
@@ -339,6 +433,10 @@ impl AwsConfig {
                 .is_some()
             || self
                 .resolved_credentials_file()
+                .map(|p| p.exists())
+                .unwrap_or(false)
+            || self
+                .resolved_config_file()
                 .map(|p| p.exists())
                 .unwrap_or(false)
     }

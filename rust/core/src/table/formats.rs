@@ -62,12 +62,17 @@ use crate::memory::{
 use crate::table::avro::{
     decode_avro_bytes_to_batches, encode_batches_to_avro_bytes, read_avro_schema,
 };
+use crate::table::excel::{
+    clean_excel_storage_uri, decode_excel_bytes_to_batches, encode_batches_to_excel_bytes,
+    list_excel_sheets, read_excel_schema, resolve_excel_sheet_from_uri,
+};
 use crate::table::options::{
     FormatReadOptions, FormatWriteOptions, TableCompression, TableFormat, TableReadOptions,
     TableStats, TableWriteOptions, TableWriteReport, WriteMode,
 };
 use crate::table::schema_ops::{
-    align_existing_batch_to_schema, delete_record_batch_where, deserialize_arrow_schema_json,
+    align_existing_batch_to_schema, compact_batch_schema_metadata_65kb,
+    compact_schema_metadata_65kb, delete_record_batch_where, deserialize_arrow_schema_json,
     evolve_and_align_batch, resolve_projection_indices, serialize_arrow_schema_json,
     update_record_batch_where, upgrade_batch_timestamps_to_ns, upgrade_schema_timestamps_to_ns,
 };
@@ -99,7 +104,7 @@ pub fn is_not_found_error(err: &Error) -> bool {
 }
 
 /// Shared concurrent storage engine powering both single-file and multi-part folder tables
-/// across `ArrowIpc`, `Parquet`, `Json`, `JsonLines`, `Csv`, `Tsv`, and `Avro`.
+/// across `ArrowIpc`, `Parquet`, `Json`, `JsonLines`, `Csv`, `Tsv`, `Avro`, and `Excel`.
 #[derive(Clone)]
 pub struct UriFormatEngine {
     format: TableFormat,
@@ -156,11 +161,35 @@ impl UriFormatEngine {
         self.is_folder
     }
 
+    fn storage_uri(&self) -> URI {
+        if !self.is_folder && self.format == TableFormat::Excel {
+            clean_excel_storage_uri(&self.uri)
+        } else {
+            self.uri.clone()
+        }
+    }
+
+    fn effective_read_opts(&self, base: &FormatReadOptions) -> FormatReadOptions {
+        let mut out = base.clone();
+        if self.format == TableFormat::Excel && out.excel_sheet.is_none() {
+            out.excel_sheet = resolve_excel_sheet_from_uri(&self.uri, None);
+        }
+        out
+    }
+
+    fn effective_write_opts(&self, base: &FormatWriteOptions) -> FormatWriteOptions {
+        let mut out = base.clone();
+        if self.format == TableFormat::Excel && out.excel_sheet.is_none() {
+            out.excel_sheet = resolve_excel_sheet_from_uri(&self.uri, None);
+        }
+        out
+    }
+
     fn schema_sidecar_uri(&self) -> Result<URI> {
         if self.is_folder {
             self.uri.join_virtual_child(SIDECAR_SCHEMA_FILENAME)
         } else {
-            self.uri
+            self.storage_uri()
                 .with_virtual_file_suffix(&format!(".{SIDECAR_SCHEMA_FILENAME}"))
         }
     }
@@ -192,7 +221,7 @@ impl UriFormatEngine {
     /// Lists active part files for this table via `BaseURI::ls(false)` (sorted deterministically).
     async fn list_part_uris(&self) -> Result<Vec<URI>> {
         if !self.is_folder {
-            return Ok(vec![self.uri.clone()]);
+            return Ok(vec![self.storage_uri()]);
         }
         let mut stream = self.uri.ls(false).await?;
         let mut parts = Vec::new();
@@ -212,19 +241,21 @@ impl UriFormatEngine {
     }
 
     /// Resolves the table's Apache Arrow `Schema` optimistically (checking in-memory cache first,
-    /// then sidecar `_arrow_schema.json`, then header/sample of the first data file).
+    /// then sidecar `_arrow_schema.json` for non-Excel formats, then header/sample of the first data file).
     pub async fn schema(&self) -> Result<Arc<Schema>> {
         if let Some(ref cached) = *self.cached_schema.read().await {
             return Ok(Arc::clone(cached));
         }
 
-        // 1. Optimistic sidecar read (1 direct read, zero `exists()` call!)
-        if let Ok(sidecar) = self.schema_sidecar_uri() {
-            if let Ok(raw) = sidecar.read_bytes().await {
-                if let Ok(sch) = deserialize_arrow_schema_json(&raw) {
-                    let arc = Arc::new(sch);
-                    *self.cached_schema.write().await = Some(Arc::clone(&arc));
-                    return Ok(arc);
+        // 1. Optimistic sidecar read (skipped for single-file Excel which embeds per-sheet schemas in `docProps/`)
+        if self.is_folder || self.format != TableFormat::Excel {
+            if let Ok(sidecar) = self.schema_sidecar_uri() {
+                if let Ok(raw) = sidecar.read_bytes().await {
+                    if let Ok(sch) = deserialize_arrow_schema_json(&raw) {
+                        let arc = Arc::new(sch);
+                        *self.cached_schema.write().await = Some(Arc::clone(&arc));
+                        return Ok(arc);
+                    }
                 }
             }
         }
@@ -239,15 +270,12 @@ impl UriFormatEngine {
                 ))
             })?
         } else {
-            self.uri.clone()
+            self.storage_uri()
         };
 
         let mapped = target_uri.read_mmap().await?;
-        let inferred = infer_format_schema_from_mapped(
-            self.format,
-            &mapped,
-            &FormatReadOptions::default(),
-        )?;
+        let eff_read_opts = self.effective_read_opts(&FormatReadOptions::default());
+        let inferred = infer_format_schema_from_mapped(self.format, &mapped, &eff_read_opts)?;
         drop(mapped);
 
         *self.cached_schema.write().await = Some(Arc::clone(&inferred));
@@ -263,7 +291,7 @@ impl UriFormatEngine {
             }
         } else {
             // Single-file `ls(false)` yields `[self]` iff it exists!
-            match self.uri.ls(false).await {
+            match self.storage_uri().ls(false).await {
                 Ok(mut st) => {
                     let mut v = Vec::new();
                     while let Some(it) = st.next().await {
@@ -281,6 +309,7 @@ impl UriFormatEngine {
         };
 
         let known_sch = self.schema().await.ok();
+        let eff_read_opts = self.effective_read_opts(&FormatReadOptions::default());
         let mut total_bytes = 0u64;
         let mut total_rows = 0u64;
         let mut col_count = known_sch.as_ref().map_or(0, |s| s.fields().len());
@@ -294,7 +323,7 @@ impl UriFormatEngine {
                     known_sch.as_ref(),
                     None,
                     4096,
-                    &FormatReadOptions::default(),
+                    &eff_read_opts,
                 )
                 .or_else(|_| {
                     decode_format_batches(
@@ -303,7 +332,7 @@ impl UriFormatEngine {
                         None,
                         None,
                         4096,
-                        &FormatReadOptions::default(),
+                        &eff_read_opts,
                     )
                 });
                 drop(mapped);
@@ -624,7 +653,8 @@ impl UriFormatEngine {
         }
 
         if report.files_written > 0 {
-            *self.cached_schema.write().await = Some(final_schema);
+            *self.cached_schema.write().await =
+                Some(Arc::new(compact_schema_metadata_65kb(&final_schema)));
         }
         Ok(report)
     }
@@ -948,7 +978,8 @@ impl UriFormatEngine {
             }
         }
         if report.files_written > 0 || schema_changed {
-            *self.cached_schema.write().await = Some(final_schema);
+            *self.cached_schema.write().await =
+                Some(Arc::new(compact_schema_metadata_65kb(&final_schema)));
         }
         Ok(report)
     }
@@ -1026,13 +1057,71 @@ impl UriFormatEngine {
 
         let mut report = TableWriteReport::default();
         let budget = crate::table::parallel::AdaptiveComputeBudget::probe_live();
+        let file_uri = self.storage_uri();
+        let eff_write_fmt = self.effective_write_opts(&options.format);
+        let eff_read_fmt = FormatReadOptions {
+            excel_sheet: eff_write_fmt.excel_sheet.clone(),
+            ..FormatReadOptions::default()
+        };
 
-        // For non-`Overwrite` modes: attempt 1 optimistic `read_mmap()` directly (ZERO `exists()` call!)
+        // For Excel workbooks, inspect existing container bytes once so untouched sibling worksheets
+        // are preserved across `#Sheet2` / `?sheet=Sheet2` updates (including `Overwrite` on a sheet!).
+        let mut existing_excel_workbook_bytes: Option<Vec<u8>> = None;
+
         let existing_batches_opt: Option<(Arc<Schema>, Vec<RecordBatch>)> =
-            if options.mode == WriteMode::Overwrite {
+            if self.format == TableFormat::Excel {
+                match file_uri.read_mmap().await {
+                    Ok(mapped) => {
+                        if mapped.is_empty() {
+                            drop(mapped);
+                            None
+                        } else {
+                            let raw_wb = mapped.as_slice().to_vec();
+                            if options.mode == WriteMode::Overwrite {
+                                drop(mapped);
+                                let has_multiple_or_other_sheets =
+                                    eff_write_fmt.excel_sheet.is_some()
+                                        || list_excel_sheets(&raw_wb)
+                                            .map(|s| s.len() > 1)
+                                            .unwrap_or(false);
+                                if has_multiple_or_other_sheets {
+                                    existing_excel_workbook_bytes = Some(raw_wb);
+                                }
+                                None
+                            } else {
+                                let decoded_sheet = decode_format_batches(
+                                    self.format,
+                                    &mapped,
+                                    None,
+                                    None,
+                                    options.target_chunk_rows.max(1024),
+                                    &eff_read_fmt,
+                                );
+                                drop(mapped); // Release mmap immediately before writing on Windows!
+                                existing_excel_workbook_bytes = Some(raw_wb.clone());
+                                match decoded_sheet {
+                                    Ok(batches) => {
+                                        let sch = read_excel_schema(
+                                            &raw_wb,
+                                            eff_read_fmt.excel_sheet.as_deref(),
+                                        )
+                                        .ok()
+                                        .or_else(|| batches.first().map(|b| b.schema()));
+                                        sch.map(|s| (s, batches))
+                                    }
+                                    Err(e) if is_not_found_error(&e) => None,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if is_not_found_error(&e) => None,
+                    Err(e) => return Err(e),
+                }
+            } else if options.mode == WriteMode::Overwrite {
                 None
             } else {
-                match self.uri.read_mmap().await {
+                match file_uri.read_mmap().await {
                     Ok(mapped) => {
                         if mapped.is_empty() {
                             drop(mapped);
@@ -1053,9 +1142,9 @@ impl UriFormatEngine {
                                 known_sidecar.as_ref(),
                                 None,
                                 options.target_chunk_rows.max(1024),
-                                &FormatReadOptions::default(),
+                                &eff_read_fmt,
                             )?;
-                            // CRITICAL on Windows: drop `mapped` IMMEDIATELY before writing back to `self.uri`!
+                            // CRITICAL on Windows: drop `mapped` IMMEDIATELY before writing back to `file_uri`!
                             drop(mapped);
                             let sch =
                                 known_sidecar.or_else(|| batches.first().map(|b| b.schema()));
@@ -1166,22 +1255,33 @@ impl UriFormatEngine {
             if options.mode == WriteMode::Overwrite {
                 if let Some(empty_sch) = empty_schema_opt {
                     let empty_batch = RecordBatch::new_empty(Arc::clone(&empty_sch));
-                    let encoded = encode_format_batches_for_uri(
-                        self.format,
-                        Some(&self.uri),
-                        &empty_sch,
-                        std::slice::from_ref(&empty_batch),
-                        options.target_chunk_rows.max(1),
-                        options.preserve_arrow_metadata,
-                        &options.format,
-                    )?;
-                    self.uri.write_bytes(&encoded).await?;
+                    let encoded = if self.format == TableFormat::Excel {
+                        encode_batches_to_excel_bytes(
+                            &empty_sch,
+                            std::slice::from_ref(&empty_batch),
+                            eff_write_fmt.excel_sheet.as_deref(),
+                            existing_excel_workbook_bytes.as_deref(),
+                            options.preserve_arrow_metadata,
+                        )?
+                    } else {
+                        encode_format_batches_for_uri(
+                            self.format,
+                            Some(&file_uri),
+                            &empty_sch,
+                            std::slice::from_ref(&empty_batch),
+                            options.target_chunk_rows.max(1),
+                            options.preserve_arrow_metadata,
+                            &eff_write_fmt,
+                        )?
+                    };
+                    file_uri.write_bytes(&encoded).await?;
                     report.files_written = 1;
                     report.created_table = true;
-                    *self.cached_schema.write().await = Some(empty_sch);
+                    *self.cached_schema.write().await =
+                        Some(Arc::new(compact_schema_metadata_65kb(&empty_sch)));
                     return Ok(report);
                 }
-                let _ = self.uri.delete().await;
+                let _ = file_uri.delete().await;
                 if let Ok(sc) = self.schema_sidecar_uri() {
                     let _ = sc.delete().await;
                 }
@@ -1204,16 +1304,26 @@ impl UriFormatEngine {
                                 if kept.is_empty() {
                                     kept.push(RecordBatch::new_empty(Arc::clone(cur_sch)));
                                 }
-                                let encoded = encode_format_batches_for_uri(
-                                    self.format,
-                                    Some(&self.uri),
-                                    cur_sch,
-                                    &kept,
-                                    options.target_chunk_rows.max(1),
-                                    options.preserve_arrow_metadata,
-                                    &options.format,
-                                )?;
-                                self.uri.write_bytes(&encoded).await?;
+                                let encoded = if self.format == TableFormat::Excel {
+                                    encode_batches_to_excel_bytes(
+                                        cur_sch,
+                                        &kept,
+                                        eff_write_fmt.excel_sheet.as_deref(),
+                                        existing_excel_workbook_bytes.as_deref(),
+                                        options.preserve_arrow_metadata,
+                                    )?
+                                } else {
+                                    encode_format_batches_for_uri(
+                                        self.format,
+                                        Some(&file_uri),
+                                        cur_sch,
+                                        &kept,
+                                        options.target_chunk_rows.max(1),
+                                        options.preserve_arrow_metadata,
+                                        &eff_write_fmt,
+                                    )?
+                                };
+                                file_uri.write_bytes(&encoded).await?;
                                 report.files_written = 1;
                             }
                         }
@@ -1392,31 +1502,47 @@ impl UriFormatEngine {
             }
         };
 
+        let compacted_schema = Arc::new(compact_schema_metadata_65kb(&current_schema));
         let batches_for_encode = if all_batches.is_empty() {
-            vec![RecordBatch::new_empty(Arc::clone(&current_schema))]
+            vec![RecordBatch::new_empty(Arc::clone(&compacted_schema))]
         } else {
             all_batches
+                .into_iter()
+                .map(|b| compact_batch_schema_metadata_65kb(&b, &compacted_schema))
+                .collect::<Result<Vec<_>>>()?
         };
 
-        let encoded = encode_format_batches_for_uri(
-            self.format,
-            Some(&self.uri),
-            &current_schema,
-            &batches_for_encode,
-            options.target_chunk_rows.max(1),
-            options.preserve_arrow_metadata,
-            &options.format,
-        )?;
-        self.uri.write_bytes(&encoded).await?;
+        let encoded = if self.format == TableFormat::Excel {
+            encode_batches_to_excel_bytes(
+                &compacted_schema,
+                &batches_for_encode,
+                eff_write_fmt.excel_sheet.as_deref(),
+                existing_excel_workbook_bytes.as_deref(),
+                options.preserve_arrow_metadata,
+            )?
+        } else {
+            encode_format_batches_for_uri(
+                self.format,
+                Some(&file_uri),
+                &compacted_schema,
+                &batches_for_encode,
+                options.target_chunk_rows.max(1),
+                options.preserve_arrow_metadata,
+                &eff_write_fmt,
+            )?
+        };
+        file_uri.write_bytes(&encoded).await?;
         report.files_written = 1;
 
-        if options.preserve_arrow_metadata && self.needs_sidecar_for_metadata(&current_schema) {
+        if options.preserve_arrow_metadata && self.needs_sidecar_for_metadata(&compacted_schema) {
             if let Ok(sc) = self.schema_sidecar_uri() {
-                let _ = sc.write_bytes(&serialize_arrow_schema_json(&current_schema)?).await;
+                let _ = sc
+                    .write_bytes(&serialize_arrow_schema_json(&compacted_schema)?)
+                    .await;
             }
         }
 
-        *self.cached_schema.write().await = Some(current_schema);
+        *self.cached_schema.write().await = Some(compacted_schema);
         Ok(report)
     }
 
@@ -1472,10 +1598,41 @@ impl UriFormatEngine {
             }
         }
 
-        let table_schema = match self.schema().await {
-            Ok(s) => s,
-            Err(e) if is_not_found_error(&e) => return Ok(Box::pin(stream::empty())),
-            Err(e) => return Err(e),
+        let table_schema = if self.format == TableFormat::Excel
+            && raw_options.format.excel_sheet.is_some()
+        {
+            let target_uri = if self.is_folder {
+                let parts = self.list_part_uris().await?;
+                match parts.into_iter().next() {
+                    Some(u) => u,
+                    None => return Ok(Box::pin(stream::empty())),
+                }
+            } else {
+                self.storage_uri()
+            };
+            match target_uri.read_mmap().await {
+                Ok(mapped) => {
+                    let s = infer_format_schema_from_mapped(
+                        self.format,
+                        &mapped,
+                        &raw_options.format,
+                    );
+                    drop(mapped);
+                    match s {
+                        Ok(sch) => sch,
+                        Err(e) if is_not_found_error(&e) => return Ok(Box::pin(stream::empty())),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) if is_not_found_error(&e) => return Ok(Box::pin(stream::empty())),
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.schema().await {
+                Ok(s) => s,
+                Err(e) if is_not_found_error(&e) => return Ok(Box::pin(stream::empty())),
+                Err(e) => return Err(e),
+            }
         };
 
         let parts = match self.list_part_uris().await {
@@ -1530,7 +1687,7 @@ impl UriFormatEngine {
         let fmt = self.format;
         let full_schema_clone = Arc::clone(&table_schema);
         let batch_size = options.batch_size.max(1);
-        let fmt_read_opts = options.format.clone();
+        let fmt_read_opts = self.effective_read_opts(&options.format);
         let pred_opt = options.filter.clone();
         let trim_needed = proj_indices_opt != read_indices_opt;
         let out_schema_clone = Arc::clone(&target_schema);
@@ -1725,6 +1882,10 @@ impl UriFormatEngine {
             Err(e) => return Err(e),
         };
 
+        let eff_read = self.effective_read_opts(&FormatReadOptions::default());
+        let eff_write = self.effective_write_opts(&FormatWriteOptions::default());
+        let compacted_schema = Arc::new(compact_schema_metadata_65kb(&table_schema));
+
         let mut total_updated = 0u64;
         for part_uri in parts {
             let mapped = match part_uri.read_mmap().await {
@@ -1735,6 +1896,11 @@ impl UriFormatEngine {
             if mapped.is_empty() {
                 continue;
             }
+            let existing_excel_wb = if self.format == TableFormat::Excel && !self.is_folder {
+                Some(mapped.as_slice().to_vec())
+            } else {
+                None
+            };
             let batches = decode_part_aligned(
                 self.format,
                 &mapped,
@@ -1742,7 +1908,7 @@ impl UriFormatEngine {
                 &table_schema,
                 None,
                 4096,
-                &FormatReadOptions::default(),
+                &eff_read,
             )?;
             drop(mapped); // Drop mmap BEFORE overwriting `part_uri` on Windows!
 
@@ -1754,19 +1920,29 @@ impl UriFormatEngine {
                     part_changed = true;
                     total_updated += matched;
                 }
-                updated_batches.push(ub);
+                updated_batches.push(compact_batch_schema_metadata_65kb(&ub, &compacted_schema)?);
             }
 
             if part_changed {
-                let encoded = encode_format_batches_for_uri(
-                    self.format,
-                    Some(&part_uri),
-                    &table_schema,
-                    &updated_batches,
-                    4096,
-                    true,
-                    &FormatWriteOptions::default(),
-                )?;
+                let encoded = if self.format == TableFormat::Excel && !self.is_folder {
+                    encode_batches_to_excel_bytes(
+                        &compacted_schema,
+                        &updated_batches,
+                        eff_write.excel_sheet.as_deref(),
+                        existing_excel_wb.as_deref(),
+                        true,
+                    )?
+                } else {
+                    encode_format_batches_for_uri(
+                        self.format,
+                        Some(&part_uri),
+                        &compacted_schema,
+                        &updated_batches,
+                        4096,
+                        true,
+                        &eff_write,
+                    )?
+                };
                 part_uri.write_bytes(&encoded).await?;
             }
         }
@@ -1786,6 +1962,10 @@ impl UriFormatEngine {
             Err(e) => return Err(e),
         };
 
+        let eff_read = self.effective_read_opts(&FormatReadOptions::default());
+        let eff_write = self.effective_write_opts(&FormatWriteOptions::default());
+        let compacted_schema = Arc::new(compact_schema_metadata_65kb(&table_schema));
+
         let mut total_deleted = 0u64;
         for part_uri in parts {
             let mapped = match part_uri.read_mmap().await {
@@ -1796,6 +1976,11 @@ impl UriFormatEngine {
             if mapped.is_empty() {
                 continue;
             }
+            let existing_excel_wb = if self.format == TableFormat::Excel && !self.is_folder {
+                Some(mapped.as_slice().to_vec())
+            } else {
+                None
+            };
             let batches = decode_part_aligned(
                 self.format,
                 &mapped,
@@ -1803,7 +1988,7 @@ impl UriFormatEngine {
                 &table_schema,
                 None,
                 4096,
-                &FormatReadOptions::default(),
+                &eff_read,
             )?;
             drop(mapped); // Drop mmap BEFORE deleting/overwriting `part_uri` on Windows!
 
@@ -1813,7 +1998,7 @@ impl UriFormatEngine {
                 let (kb, del) = delete_record_batch_where(&b, filter)?;
                 part_deleted += del;
                 if kb.num_rows() > 0 {
-                    kept_batches.push(kb);
+                    kept_batches.push(compact_batch_schema_metadata_65kb(&kb, &compacted_schema)?);
                 }
             }
 
@@ -1822,15 +2007,30 @@ impl UriFormatEngine {
                 if kept_batches.is_empty() && self.is_folder {
                     let _ = part_uri.delete().await;
                 } else {
-                    let encoded = encode_format_batches_for_uri(
-                        self.format,
-                        Some(&part_uri),
-                        &table_schema,
-                        &kept_batches,
-                        4096,
-                        true,
-                        &FormatWriteOptions::default(),
-                    )?;
+                    let encoded = if self.format == TableFormat::Excel && !self.is_folder {
+                        let non_empty_or_header = if kept_batches.is_empty() {
+                            vec![RecordBatch::new_empty(Arc::clone(&compacted_schema))]
+                        } else {
+                            kept_batches
+                        };
+                        encode_batches_to_excel_bytes(
+                            &compacted_schema,
+                            &non_empty_or_header,
+                            eff_write.excel_sheet.as_deref(),
+                            existing_excel_wb.as_deref(),
+                            true,
+                        )?
+                    } else {
+                        encode_format_batches_for_uri(
+                            self.format,
+                            Some(&part_uri),
+                            &compacted_schema,
+                            &kept_batches,
+                            4096,
+                            true,
+                            &eff_write,
+                        )?
+                    };
                     part_uri.write_bytes(&encoded).await?;
                 }
             }
@@ -1854,7 +2054,7 @@ impl UriFormatEngine {
         }
 
         // Preserve existing folder part compression (e.g. `.jsonl.gz`) during compaction!
-        let mut compact_opts = FormatWriteOptions::default();
+        let mut compact_opts = self.effective_write_opts(&FormatWriteOptions::default());
         if let Some(first_part) = parts.first() {
             match crate::compression::detect_codec_from_path(&first_part.effective_target_path()) {
                 Some(crate::compression::CompressionCodec::Gzip) => {
@@ -1873,6 +2073,7 @@ impl UriFormatEngine {
             }
         }
 
+        let eff_read = self.effective_read_opts(&FormatReadOptions::default());
         let mut all_batches = Vec::new();
         for p in &parts {
             let mapped = p.read_mmap().await?;
@@ -1884,7 +2085,7 @@ impl UriFormatEngine {
                     &table_schema,
                     None,
                     4096,
-                    &FormatReadOptions::default(),
+                    &eff_read,
                 )?;
                 all_batches.extend(batches);
             }
@@ -1924,8 +2125,13 @@ impl UriFormatEngine {
 }
 
 fn detect_is_folder_layout(format: TableFormat, uri: &URI) -> bool {
+    let check_uri = if format == TableFormat::Excel {
+        clean_excel_storage_uri(uri)
+    } else {
+        uri.clone()
+    };
     // Check if URI explicitly addresses a `.zip` archive root (`bundle.zip#`) or inner directory (`bundle.zip#dir/`)
-    if let Ok(Some(zspec)) = crate::compression::ZipUriSpec::parse_from_uri(uri) {
+    if let Ok(Some(zspec)) = crate::compression::ZipUriSpec::parse_from_uri(&check_uri) {
         if zspec.entry_path.is_empty() || zspec.entry_path.ends_with('/') {
             return true;
         }
@@ -1936,7 +2142,7 @@ fn detect_is_folder_layout(format: TableFormat, uri: &URI) -> bool {
             .unwrap_or(&zspec.entry_path);
         return !format.matches_filename(base);
     }
-    let path = uri.effective_target_path();
+    let path = check_uri.effective_target_path();
     if path.ends_with('/') {
         return true;
     }
@@ -2016,6 +2222,11 @@ define_uri_format_table!(
     AvroTable,
     TableFormat::Avro,
     "Apache Avro Object Container File (`Obj\\x01`, `.avro`) & Multi-Part Folder Table."
+);
+define_uri_format_table!(
+    ExcelTable,
+    TableFormat::Excel,
+    "Pure-Rust Microsoft Excel OpenXML Workbook (`.xlsx` / `.xlsm`) & Multi-Part Folder Table."
 );
 
 // =============================================================================
@@ -2756,8 +2967,17 @@ impl IcebergFormatTable {
 }
 
 // =============================================================================
-// Low-Level Format Encoders & Decoders (Arrow IPC, Parquet, JSON, JSONL, CSV, TSV, Avro)
+// Low-Level Format Encoders & Decoders (Arrow IPC, Parquet, JSON, JSONL, CSV, TSV, Avro, Excel)
 // =============================================================================
+
+fn ensure_utf8_text_bytes(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if std::str::from_utf8(bytes).is_ok() {
+        std::borrow::Cow::Borrowed(bytes)
+    } else {
+        let decoded = crate::media::decode_bytes_to_utf8_string(bytes.to_vec(), None);
+        std::borrow::Cow::Owned(decoded.into_bytes())
+    }
+}
 
 pub(crate) fn infer_format_schema_from_mapped(
     format: TableFormat,
@@ -2779,8 +2999,11 @@ pub(crate) fn infer_format_schema_from_mapped(
             Ok(Arc::new(upgrade_schema_timestamps_to_ns(builder.schema().as_ref())))
         }
         TableFormat::Avro => read_avro_schema(bytes),
+        TableFormat::Excel => read_excel_schema(bytes, opts.excel_sheet.as_deref()),
         TableFormat::Csv | TableFormat::Tsv => {
-            let clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let raw_clean = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let utf8_clean = ensure_utf8_text_bytes(raw_clean);
+            let clean: &[u8] = &utf8_clean;
             let delim = opts.csv_delimiter.unwrap_or(if format == TableFormat::Tsv {
                 b'\t'
             } else {
@@ -2903,8 +3126,14 @@ pub(crate) fn decode_format_batches(
 
         TableFormat::Avro => decode_avro_bytes_to_batches(slice, batch_size.max(1), projection),
 
+        TableFormat::Excel => {
+            decode_excel_bytes_to_batches(slice, opts.excel_sheet.as_deref(), batch_size.max(1), projection)
+        }
+
         TableFormat::Csv | TableFormat::Tsv => {
-            let clean = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+            let raw_clean = slice.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(slice);
+            let utf8_clean = ensure_utf8_text_bytes(raw_clean);
+            let clean: &[u8] = &utf8_clean;
             let delim = opts.csv_delimiter.unwrap_or(if format == TableFormat::Tsv {
                 b'\t'
             } else {
@@ -3095,9 +3324,31 @@ pub(crate) fn encode_format_batches(
     preserve_arrow_metadata: bool,
     opts: &FormatWriteOptions,
 ) -> Result<Vec<u8>> {
+    let effective_schema: Arc<Schema> = if preserve_arrow_metadata {
+        Arc::new(compact_schema_metadata_65kb(schema))
+    } else {
+        let stripped_fields: Vec<Field> = schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_metadata(HashMap::new()))
+            .collect();
+        Arc::new(Schema::new(stripped_fields))
+    };
+    let compacted_batches: Vec<RecordBatch> = batches
+        .iter()
+        .map(|b| {
+            if b.num_columns() == effective_schema.fields().len() {
+                compact_batch_schema_metadata_65kb(b, &effective_schema)
+            } else {
+                let b_comp = Arc::new(compact_schema_metadata_65kb(b.schema().as_ref()));
+                compact_batch_schema_metadata_65kb(b, &b_comp)
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     match format {
         TableFormat::ArrowIpc | TableFormat::Iceberg | TableFormat::Dram => {
-            encode_batches_arrow_file(schema, batches, chunk_rows.max(1))
+            encode_batches_arrow_file(&effective_schema, &compacted_batches, chunk_rows.max(1))
         }
 
         TableFormat::Parquet => {
@@ -3135,9 +3386,9 @@ pub(crate) fn encode_format_batches(
                 .build();
             let mut buf = Vec::with_capacity(4096);
             {
-                let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))
+                let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(&effective_schema), Some(props))
                     .map_err(|e| Error::Cache(format!("Parquet writer init failed: {e}")))?;
-                for b in batches {
+                for b in &compacted_batches {
                     if b.num_rows() > 0 {
                         writer
                             .write(b)
@@ -3152,10 +3403,18 @@ pub(crate) fn encode_format_batches(
         }
 
         TableFormat::Avro => encode_batches_to_avro_bytes(
-            schema,
-            batches,
+            &effective_schema,
+            &compacted_batches,
             opts.avro_block_rows.max(64),
             opts.compression,
+            preserve_arrow_metadata,
+        ),
+
+        TableFormat::Excel => encode_batches_to_excel_bytes(
+            &effective_schema,
+            &compacted_batches,
+            opts.excel_sheet.as_deref(),
+            None,
             preserve_arrow_metadata,
         ),
 
@@ -3171,14 +3430,14 @@ pub(crate) fn encode_format_batches(
                     .with_header(opts.csv_has_header)
                     .with_delimiter(delim)
                     .build(&mut buf);
-                if batches.is_empty() || batches.iter().all(|b| b.num_rows() == 0) {
+                if compacted_batches.is_empty() || compacted_batches.iter().all(|b| b.num_rows() == 0) {
                     // Write header-only empty batch if `csv_has_header`
-                    let empty = prepare_batch_for_csv(&RecordBatch::new_empty(Arc::clone(schema)))?;
+                    let empty = prepare_batch_for_csv(&RecordBatch::new_empty(Arc::clone(&effective_schema)))?;
                     writer
                         .write(&empty)
                         .map_err(|e| Error::Cache(format!("CSV empty header write failed: {e}")))?;
                 } else {
-                    for b in batches {
+                    for b in &compacted_batches {
                         if b.num_rows() > 0 {
                             let safe = prepare_batch_for_csv(b)?;
                             writer
@@ -3193,7 +3452,7 @@ pub(crate) fn encode_format_batches(
 
         TableFormat::Json => {
             let mut rows = Vec::new();
-            for b in batches {
+            for b in &compacted_batches {
                 record_batch_to_json_objects(b, &mut rows);
             }
             let val = JsonValue::Array(rows);
@@ -3207,7 +3466,7 @@ pub(crate) fn encode_format_batches(
         TableFormat::JsonLines => {
             let mut out = Vec::with_capacity(4096);
             let mut rows = Vec::new();
-            for b in batches {
+            for b in &compacted_batches {
                 rows.clear();
                 record_batch_to_json_objects(b, &mut rows);
                 for obj in &rows {
@@ -3322,13 +3581,14 @@ fn parse_json_or_jsonl_objects(
     bytes: &[u8],
     max_rows: Option<usize>,
 ) -> Result<Vec<JsonValue>> {
-    let text = std::str::from_utf8(bytes).map_err(|e| {
-        Error::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("invalid UTF-8 in JSON table: {e}"),
-        ))
-    })?;
-    let trimmed = text.trim();
+    let text_cow: std::borrow::Cow<'_, str> = match std::str::from_utf8(bytes) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => std::borrow::Cow::Owned(crate::media::decode_bytes_to_utf8_string(
+            bytes.to_vec(),
+            None,
+        )),
+    };
+    let trimmed = text_cow.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }

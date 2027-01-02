@@ -93,6 +93,9 @@ async fn dram_pool_auto_spills_mmaps_promotes_and_garbage_collects() {
         default_ttl_secs: 60,
         promote_after_hits: 2,
         stream_batch: StreamBatchConfig::small(),
+        min_free_disk_bytes: 0,
+        remote_spill_uri: None,
+        ..DramConfig::default()
     };
     let dram = DramPool::open(cfg, probe).unwrap();
     assert_eq!(dram.live_gpu_budget_bytes(), 8 * 1024 * 1024 * 1024);
@@ -590,3 +593,333 @@ fn memory_ledger_executes_7step_capacity_negotiation_limits_and_flex_idle() {
     let cap_err = ledger.negotiate_admission(&huge_req).unwrap_err();
     assert!(matches!(cap_err, Error::CapacityShortage { .. }));
 }
+
+#[tokio::test]
+async fn dram_pool_three_tier_cascading_spill_lz4_xxh3_verification_and_promotion() {
+    use yggdryl::memory::{
+        YGGDRAM_REMOTE_MAGIC, decode_remote_spill_frame, encode_remote_spill_frame,
+    };
+    use yggdryl::xxhash::xxh3_64;
+
+    let tmp = TempDir::new().unwrap();
+    let probe = test_probe(16 * 1024 * 1024 * 1024, None);
+    let remote_dir = tmp.path().join("remote_s3_sim");
+    let remote_prefix = Lrl::from_path(&remote_dir).to_string();
+
+    // Tight 8 KiB RAM cap and 12 KiB local DiskDram cap so 5 KiB blocks cascade `Ram -> DiskDram -> RemoteS3`!
+    let cfg = DramConfig {
+        dram_dir: tmp.path().join("dram_local"),
+        ram_cap_bytes: Some(8 * 1024),
+        disk_cap_bytes: 12 * 1024,
+        min_free_disk_bytes: 0,
+        remote_spill_uri: Some(remote_prefix),
+        compress_remote_spill: true,
+        promote_after_hits: 2,
+        stream_batch: StreamBatchConfig::small(),
+        ..DramConfig::default()
+    };
+    let dram = DramPool::open(cfg, probe).unwrap();
+    assert!(!dram.session_id().is_empty());
+
+    let make_block = |tag: u8| -> Vec<u8> {
+        (0..(5 * 1024))
+            .map(|i| tag.wrapping_add(((i / 64) % 13) as u8))
+            .collect()
+    };
+    let b1 = make_block(0x10);
+    let b2 = make_block(0x20);
+    let b3 = make_block(0x30);
+    let b4 = make_block(0x40);
+
+    dram.put("block_1", &b1, None).await.unwrap();
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::Ram));
+
+    dram.put("block_2", &b2, None).await.unwrap();
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("block_2"), Some(MemoryTier::Ram));
+
+    dram.put("block_3", &b3, None).await.unwrap();
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("block_2"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("block_3"), Some(MemoryTier::Ram));
+
+    // Inserting block_4 spills block_3 to DiskDram (would hit 15 KiB > 12 KiB disk cap),
+    // automatically evicting coldest DiskDram block (`block_1`) to `MemoryTier::RemoteS3`!
+    dram.put("block_4", &b4, None).await.unwrap();
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::RemoteS3));
+    assert_eq!(dram.tier_of("block_2"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("block_3"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("block_4"), Some(MemoryTier::Ram));
+
+    let st = dram.stats();
+    assert_eq!(st.ram_entries, 1);
+    assert_eq!(st.disk_entries, 2);
+    assert_eq!(st.s3_entries, 1);
+    assert_eq!(st.s3_bytes, b1.len() as u64);
+    assert!(st.s3_spills >= 1);
+
+    // Inspect the raw `YGGDRAM1` + `uncompressed_len: u64` + `xxh3_64: u64` + LZ4 frame on RemoteS3!
+    let remote_b1_uri = dram.uri_of("block_1").expect("remote URI for block_1");
+    assert!(remote_b1_uri.path().ends_with("block_1.dram.lz4"));
+    assert!(remote_b1_uri.path().contains(dram.session_id()));
+
+    let raw_frame = remote_b1_uri.read_bytes().await.unwrap();
+    assert_eq!(&raw_frame[..8], &YGGDRAM_REMOTE_MAGIC);
+    assert!(
+        raw_frame.len() < b1.len(),
+        "LZ4 remote spill frame ({}) must be smaller than raw payload ({})",
+        raw_frame.len(),
+        b1.len()
+    );
+    let mut len_le = [0u8; 8];
+    len_le.copy_from_slice(&raw_frame[8..16]);
+    assert_eq!(u64::from_le_bytes(len_le), b1.len() as u64);
+
+    let mut hash_le = [0u8; 8];
+    hash_le.copy_from_slice(&raw_frame[16..24]);
+    assert_eq!(u64::from_le_bytes(hash_le), xxh3_64(&b1));
+
+    // Verify `xxh3_64` tampering detection rejects corrupted frames deterministically!
+    let mut corrupted = encode_remote_spill_frame(&b1, true).unwrap();
+    corrupted[16] ^= 0xFF;
+    assert!(decode_remote_spill_frame(&corrupted, true).is_err());
+
+    // Free DiskDram headroom (while RAM remains occupied by `block_4`) and read `block_1`:
+    // hit #1 (< promote_after_hits=2) transparently fetches from RemoteS3, verifies xxh3_64,
+    // LZ4-decompresses, and promotes `RemoteS3 -> DiskDram`!
+    assert!(dram.remove("block_2").await.unwrap());
+    let fetched_1 = dram
+        .get_mmap("block_1")
+        .await
+        .unwrap()
+        .expect("block_1 fetched from RemoteS3");
+    assert_eq!(fetched_1.as_slice(), b1.as_slice());
+    drop(fetched_1);
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::DiskDram));
+    assert!(dram.stats().s3_promotions >= 1);
+    assert!(
+        !remote_b1_uri.exists().await.unwrap(),
+        "remote object must be cleaned up on promotion to DiskDram"
+    );
+
+    // Free RAM headroom (`block_4`) and read `block_1` again (hit #2 >= promote_after_hits=2):
+    // transparently promotes `DiskDram -> Ram`!
+    assert!(dram.remove("block_4").await.unwrap());
+    let fetched_2 = dram
+        .get_mmap("block_1")
+        .await
+        .unwrap()
+        .expect("block_1 promoted to Ram");
+    assert_eq!(fetched_2.as_slice(), b1.as_slice());
+    assert_eq!(dram.tier_of("block_1"), Some(MemoryTier::Ram));
+    assert!(dram.stats().total_promotions >= 1);
+}
+
+#[tokio::test]
+async fn dram_pool_startup_gc_on_open_and_shutdown_cleanup_remove_local_and_remote_artifacts() {
+    let tmp = TempDir::new().unwrap();
+    let dram_dir = tmp.path().join("dram_gc_session");
+    std::fs::create_dir_all(&dram_dir).unwrap();
+
+    // Seed orphaned `.dram` files from prior crashed runs + a stale `duckdb_tmp` spill directory BEFORE `DramPool::open`!
+    let orphan_1 = dram_dir.join("01900000-0000-7000-8000-deadbeef0001__old_chunk.dram");
+    let orphan_2 = dram_dir.join("untracked_crash.dram");
+    let duckdb_tmp = dram_dir.join("duckdb_tmp");
+    std::fs::create_dir_all(&duckdb_tmp).unwrap();
+    let stale_spill = duckdb_tmp.join("tmp_sort_run.tmp");
+
+    std::fs::write(&orphan_1, vec![0x55u8; 2048]).unwrap();
+    std::fs::write(&orphan_2, vec![0x66u8; 1024]).unwrap();
+    std::fs::write(&stale_spill, vec![0x77u8; 4096]).unwrap();
+
+    let probe = test_probe(16 * 1024 * 1024 * 1024, None);
+    let remote_prefix = "mem://dram_shutdown_s3/spill".to_string();
+    let cfg = DramConfig {
+        dram_dir: dram_dir.clone(),
+        ram_cap_bytes: Some(4 * 1024),
+        disk_cap_bytes: 4 * 1024,
+        min_free_disk_bytes: 0,
+        remote_spill_uri: Some(remote_prefix.clone()),
+        startup_gc_on_open: true,
+        startup_gc_stale_secs: 0,
+        ..DramConfig::default()
+    };
+
+    let dram = DramPool::open(cfg, probe).unwrap();
+    assert!(!orphan_1.exists(), "startup_gc_cleanup must sweep dead-session .dram files");
+    assert!(!orphan_2.exists(), "startup_gc_cleanup must sweep unprefixed orphan .dram files");
+    assert!(!duckdb_tmp.exists(), "startup_gc_cleanup must sweep stale duckdb_tmp directory");
+
+    let open_stats = dram.stats();
+    assert!(
+        open_stats.startup_gc_reclaimed_bytes >= (2048 + 1024 + 4096),
+        "expected >= 7168 startup GC reclaimed bytes, got {}",
+        open_stats.startup_gc_reclaimed_bytes
+    );
+    assert!(open_stats.startup_gc_files_removed >= 3);
+
+    // Populate allocations across all 3 tiers (`Ram`, `DiskDram`, `RemoteS3`)
+    dram.put("s3_item", &vec![0x11u8; 3 * 1024], None)
+        .await
+        .unwrap();
+    dram.put("disk_item", &vec![0x22u8; 3 * 1024], None)
+        .await
+        .unwrap();
+    dram.put("ram_item", &vec![0x33u8; 3 * 1024], None)
+        .await
+        .unwrap();
+
+    assert_eq!(dram.tier_of("s3_item"), Some(MemoryTier::RemoteS3));
+    assert_eq!(dram.tier_of("disk_item"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("ram_item"), Some(MemoryTier::Ram));
+
+    let s3_uri = dram.uri_of("s3_item").unwrap();
+    let disk_uri = dram.uri_of("disk_item").unwrap();
+    assert!(s3_uri.exists().await.unwrap());
+    assert!(disk_uri.exists().await.unwrap());
+
+    // Execute `shutdown_cleanup` and verify all local `.dram` and remote `<session_id>/*` objects are deleted!
+    let shut_rep = dram.shutdown_cleanup().await.unwrap();
+    assert!(shut_rep.reclaimed_bytes >= 9 * 1024);
+    assert!(shut_rep.orphans_swept >= 1);
+    assert!(shut_rep.remote_removed >= 1);
+    assert!(!s3_uri.exists().await.unwrap());
+    assert!(!disk_uri.exists().await.unwrap());
+
+    let after_stats = dram.stats();
+    assert_eq!(after_stats.ram_entries, 0);
+    assert_eq!(after_stats.disk_entries, 0);
+    assert_eq!(after_stats.s3_entries, 0);
+}
+
+#[tokio::test]
+async fn dram_pool_defragment_and_rebalance_compacts_buffers_and_rebalances_across_all_three_tiers() {
+    let tmp = TempDir::new().unwrap();
+    let probe = test_probe(16 * 1024 * 1024 * 1024, None);
+
+    let cfg = DramConfig {
+        dram_dir: tmp.path().join("dram_defrag"),
+        ram_cap_bytes: Some(8 * 1024),
+        disk_cap_bytes: 8 * 1024,
+        min_free_disk_bytes: 0,
+        remote_spill_uri: Some("mem://dram_defrag_s3/bucket".to_string()),
+        promote_after_hits: 2,
+        defrag_slack_threshold_ratio: 0.25,
+        stream_batch: StreamBatchConfig::small(),
+        ..DramConfig::default()
+    };
+    let dram = DramPool::open(cfg, probe).unwrap();
+
+    // 1. Verify `RamStore` excess Vec capacity compaction (`1 KiB` len inside `16 KiB` capacity -> 93.75% slack)
+    let mut slack_vec = Vec::with_capacity(16 * 1024);
+    slack_vec.extend_from_slice(&[0x99u8; 1024]);
+    dram.put_owned("slack_buf", slack_vec, None).await.unwrap();
+    let compact_rep = dram.defragment_and_rebalance().await.unwrap();
+    assert_eq!(compact_rep.compacted_ram_entries, 1);
+    assert!(compact_rep.compacted_ram_slack_bytes >= 15 * 1024);
+    dram.remove("slack_buf").await.unwrap();
+
+    // 2. Populate 3 blocks (5 KiB each) across `RemoteS3`, `DiskDram`, and `Ram`:
+    let payload_hot: Vec<u8> = (0..(5 * 1024)).map(|i| ((i % 97) as u8) ^ 0xA5).collect();
+    let payload_warm: Vec<u8> = (0..(5 * 1024)).map(|i| ((i % 89) as u8) ^ 0x5A).collect();
+    let payload_cold: Vec<u8> = (0..(5 * 1024)).map(|i| ((i % 83) as u8) ^ 0x3C).collect();
+
+    dram.put("hot_in_s3", &payload_hot, None).await.unwrap();
+    dram.put("warm_in_disk", &payload_warm, None).await.unwrap();
+    dram.put("cold_in_ram", &payload_cold, None).await.unwrap();
+
+    assert_eq!(dram.tier_of("hot_in_s3"), Some(MemoryTier::RemoteS3));
+    assert_eq!(dram.tier_of("warm_in_disk"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("cold_in_ram"), Some(MemoryTier::Ram));
+
+    // Touch `hot_in_s3` twice (`hits = 2 >= promote_after_hits`) and `warm_in_disk` once (`hits = 1`),
+    // leaving `cold_in_ram` untouched (`hits = 0`). Because both Ram (5/8 KiB) and DiskDram (5/8 KiB)
+    // lack free room for another 5 KiB block, `get_mmap` cannot promote without evicting colder blocks!
+    let _ = dram.get_mmap("hot_in_s3").await.unwrap().unwrap();
+    let _ = dram.get_mmap("hot_in_s3").await.unwrap().unwrap();
+    let _ = dram.get_mmap("warm_in_disk").await.unwrap().unwrap();
+    assert_eq!(dram.tier_of("hot_in_s3"), Some(MemoryTier::RemoteS3));
+
+    // Run `defragment_and_rebalance`: resolves the temperature inversion across all 3 tiers!
+    let reb_rep = dram.defragment_and_rebalance().await.unwrap();
+    assert!(reb_rep.promoted_to_ram >= 1);
+    assert!(reb_rep.demoted_ram_to_disk >= 1);
+    assert!(reb_rep.rebalanced_bytes >= 10 * 1024);
+
+    assert_eq!(dram.tier_of("hot_in_s3"), Some(MemoryTier::Ram));
+    assert_eq!(dram.tier_of("warm_in_disk"), Some(MemoryTier::DiskDram));
+    assert_eq!(dram.tier_of("cold_in_ram"), Some(MemoryTier::RemoteS3));
+
+    // Data integrity remains 100% intact across all 3 rebalanced tiers!
+    assert_eq!(
+        dram.get_mmap("hot_in_s3").await.unwrap().unwrap().as_slice(),
+        payload_hot.as_slice()
+    );
+    assert_eq!(
+        dram.get_mmap("warm_in_disk").await.unwrap().unwrap().as_slice(),
+        payload_warm.as_slice()
+    );
+    assert_eq!(
+        dram.get_mmap("cold_in_ram").await.unwrap().unwrap().as_slice(),
+        payload_cold.as_slice()
+    );
+    assert!(dram.stats().defragmentations >= 2);
+}
+
+#[test]
+fn worker_resource_bounds_adapts_supervisor_memory_limits_threads_and_prefill_under_ram_pressure() {
+    use yggdryl::engine::{EngineSupervisor, WorkerResourceBounds};
+    use yggdryl::hardware::{DeviceTopology, PhysicalStoreKind};
+    use yggdryl::model::{BaseModel, ModelPresets};
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    let bounds = WorkerResourceBounds::default();
+    assert!((bounds.max_ram_fraction - 0.78).abs() < 1e-9);
+    assert!((bounds.max_vram_fraction - 0.90).abs() < 1e-9);
+    assert_eq!(bounds.min_free_os_ram_bytes, GIB);
+    assert_eq!(bounds.min_threads, 1);
+    assert_eq!(bounds.max_prefill_chunk_size, 512);
+    assert_eq!(bounds.min_context_tokens, 256);
+    assert!(bounds.auto_scale_to_worker);
+
+    // Constrained worker topology: 8 GiB total RAM, ~2.0 GiB currently free -> high RAM pressure!
+    let constrained_topo = DeviceTopology::synthetic_cpu_only(
+        8 * GIB,
+        2050 * MIB,
+        32.0,
+        128 * GIB,
+        3.5,
+    );
+    let sup = EngineSupervisor::with_topology(constrained_topo);
+    let applied = sup.apply_worker_bounds(&bounds);
+
+    assert!(applied.high_ram_pressure);
+    assert!(applied.recommended_prefill_chunk_size <= 128);
+    assert!(applied.recommended_threads < 8 && applied.recommended_threads >= 1);
+    assert_eq!(applied.memory_limits.ram_reserve_bytes, Some(GIB));
+
+    // Guarantees >= 1 GiB OS safety floor while admitting larger local models (`smollm2-360m-q4`, `qwen2.5-0.5b-q4`, `qwen2.5-1.5b-q4`) safely!
+    let ledger_cap = sup
+        .with_ledger(|l| l.capacity_bytes(PhysicalStoreKind::HostRam))
+        .unwrap();
+    assert!(ledger_cap <= 1350 * MIB);
+
+    let smol_360m = ModelPresets::smollm2_360m_q4();
+    let res_360m = sup.admit_model(smol_360m.spec(), 128, 128).unwrap();
+    assert!(res_360m.committed_bytes > 0);
+    sup.mark_model_idle(&smol_360m.spec().id, true);
+
+    let mut qwen_1_5b_spec = ModelPresets::qwen25_0_5b_q4().into_spec();
+    qwen_1_5b_spec.id = "qwen2.5-1.5b-q4".to_string();
+    qwen_1_5b_spec.params_millions = 1_500;
+    let res_1_5b = sup.admit_model(&qwen_1_5b_spec, 128, 128).unwrap();
+    assert!(
+        res_1_5b.evicted_idle_models.contains(&"smollm2-360m-q4".to_string()),
+        "MemoryLedger must auto-evict idle 360M model so 1.5B fits inside WorkerResourceBounds without OOM"
+    );
+    let (committed, _cache) = sup.ledger_usage_totals();
+    assert!(committed <= ledger_cap);
+}
+

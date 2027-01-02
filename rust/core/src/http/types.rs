@@ -1081,16 +1081,21 @@ impl HttpResponse {
         Ok(Bytes::from(maybe.into_owned()))
     }
 
-    /// Decodes the response body as UTF-8 text.
+    /// Decodes the response body as UTF-8 text (honoring `Content-Type` `charset` and sanitizing
+    /// Windows-1252 / Latin-1 bytes cleanly to UTF-8 via `crate::media::charset`).
     pub fn text(&self) -> Result<String> {
-        let bytes = if self.metrics.decompressed_codec.is_none()
+        let decoded_bytes = if self.metrics.decompressed_codec.is_none()
             && self.headers.content_encoding_codec().is_some()
         {
             self.decompressed_bytes()?
         } else {
             self.body.clone()
         };
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let charset = self.headers.media_type().charset;
+        Ok(
+            crate::media::charset::decode_text_utf8_or_cp1252(&decoded_bytes, charset.as_deref())
+                .into_owned(),
+        )
     }
 
     /// Deserializes the response body from JSON into `T`.

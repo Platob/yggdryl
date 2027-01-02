@@ -31,6 +31,7 @@ export function registerConnectionsCommand(program: Command, getCtx: () => CliCo
 
   connections
     .command("connect")
+    .alias("add")
     .summary("Connect a coding agent harness to Yggdryl's local OpenAI (/v1) & MCP (/mcp) endpoints")
     .addArgument(
       program

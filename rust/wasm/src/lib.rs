@@ -484,18 +484,31 @@ pub fn dispatch_wasm_rpc(method: &str, params: Value) -> Result<Value> {
         "uri.inspect" => block_on_wasm(rpc_uri_inspect(&params)),
         "expr.parse" => rpc_expr_parse(&params),
         "expr.eval" | "sql.query" => block_on_wasm(rpc_expr_eval_or_sql(&params)),
+        "sql.duckdb_ext_info" => Ok(json!({
+            "extension_name": "yggdryl",
+            "embedded_cli": "Zero-install active inside yggdryl sql and @yggdryl/wasm",
+            "standalone_install_sql": ["INSTALL yggdryl FROM community;", "LOAD yggdryl;"],
+        })),
 
-        // Universal Data I/O (`mem://` & local WASI files)
-        "data.read" => block_on_wasm(rpc_data_read(&params)),
-        "data.write" => block_on_wasm(rpc_data_write(&params)),
-        "data.convert" => block_on_wasm(rpc_data_convert(&params)),
-        "data.schema" => block_on_wasm(rpc_data_schema(&params)),
-        "data.stats" => block_on_wasm(rpc_data_stats(&params)),
-        "data.ls" => block_on_wasm(rpc_data_ls(&params)),
-        "data.glob" => block_on_wasm(rpc_data_glob(&params)),
-        "data.compress" => block_on_wasm(rpc_data_compress(&params)),
-        "data.decompress" => block_on_wasm(rpc_data_decompress(&params)),
-        "data.zip" => block_on_wasm(rpc_data_zip(&params)),
+        // Universal Data / Table / Filesystem I/O (`mem://` & local WASI files)
+        "data.read" | "table.read" => block_on_wasm(rpc_data_read(&params)),
+        "data.write" | "table.write" => block_on_wasm(rpc_data_write(&params)),
+        "data.convert" | "table.convert" => block_on_wasm(rpc_data_convert(&params)),
+        "data.schema" | "table.schema" => block_on_wasm(rpc_data_schema(&params)),
+        "data.stats" | "table.stats" => block_on_wasm(rpc_data_stats(&params)),
+        "table.compact" => block_on_wasm(rpc_table_compact(&params)),
+        "data.ls" | "fs.ls" => block_on_wasm(rpc_data_ls(&params)),
+        "data.glob" | "fs.glob" => block_on_wasm(rpc_data_glob(&params)),
+        "data.compress" | "fs.compress" => block_on_wasm(rpc_data_compress(&params)),
+        "data.decompress" | "fs.decompress" => block_on_wasm(rpc_data_decompress(&params)),
+        "data.zip" | "fs.zip" => block_on_wasm(rpc_data_zip(&params)),
+        "fs.cat" => block_on_wasm(rpc_fs_cat(&params)),
+        "fs.put" => block_on_wasm(rpc_fs_put(&params)),
+        "fs.cp" => block_on_wasm(rpc_fs_cp(&params)),
+        "fs.mv" => block_on_wasm(rpc_fs_mv(&params)),
+        "fs.rm" => block_on_wasm(rpc_fs_rm(&params)),
+        "fs.stat" => block_on_wasm(rpc_fs_stat(&params)),
+        "fs.hash" | "xxhash.hash" => block_on_wasm(rpc_fs_hash(&params)),
 
         // Apache Iceberg v3 (`mem://` & storage URIs)
         "iceberg.inspect" => block_on_wasm(rpc_iceberg_inspect(&params)),
@@ -547,11 +560,27 @@ pub fn dispatch_wasm_rpc(method: &str, params: Value) -> Result<Value> {
             let rep = rt.dram.gc().await?;
             Ok(serde_json::to_value(rep)?)
         }),
+        "dram.defragment" => block_on_wasm(async {
+            let rep = rt.dram.defragment_and_rebalance().await?;
+            Ok(serde_json::to_value(rep)?)
+        }),
         "config.show" => rpc_config_show(rt),
         "config.set" => rpc_config_set(rt, &params),
         "config.reset" => rpc_config_reset(rt),
         "uuid.v7" => {
             let id = uuid_v7_now();
+            Ok(json!({
+                "uuid": id.to_string(),
+                "timestamp_ns": yggdryl::uuid_ext::extract_uuid_v7_timestamp_ns(&id),
+            }))
+        }
+        "uuid.event" => {
+            let ts = opt_u64(&params, "timestamp_ns")
+                .map(|v| v as i64)
+                .unwrap_or_else(monotonic_now_ns);
+            let domain = opt_str(&params, "domain").unwrap_or("event");
+            let payload = opt_str(&params, "payload").unwrap_or("");
+            let id = yggdryl::uuid_ext::uuid_for_event(ts, domain, payload.as_bytes());
             Ok(json!({
                 "uuid": id.to_string(),
                 "timestamp_ns": yggdryl::uuid_ext::extract_uuid_v7_timestamp_ns(&id),
@@ -2179,6 +2208,44 @@ async fn rpc_expr_eval_or_sql(params: &Value) -> Result<Value> {
         .unwrap_or(DisplayStyle::Box);
     let out_opt = opt_str(params, "output_uri").or_else(|| opt_str(params, "out"));
 
+    // If `expr` is a DML statement (`WriteInto` / `MergeInto`), run `execute_uri_sql` once and capture `write_report`!
+    if matches!(expr, Expression::WriteInto(_) | Expression::MergeInto(_)) {
+        let outcome = yggdryl::expr::execute_uri_sql(raw_sql).await?;
+        let mut batches = outcome.batches;
+        if let Some(lim) = limit {
+            batches = slice_batches_offset_limit(&batches, 0, Some(lim));
+        }
+        let row_count: usize = batches.iter().map(|b| b.num_rows()).sum();
+        let columns: Vec<Value> = batches
+            .first()
+            .map(|b| arrow_schema_fields_json(&b.schema()))
+            .unwrap_or_default();
+        let rows = batches_to_json_array(&batches, limit);
+        let rendered_table = ArrowDisplay::render_batches(
+            &batches,
+            &DisplayOptions::default()
+                .with_style(style)
+                .with_max_rows(limit.unwrap_or(50).max(1)),
+        );
+        let rows_affected = outcome
+            .write_report
+            .as_ref()
+            .map(|r| r.rows_written.max(r.rows_inserted + r.rows_updated))
+            .unwrap_or(0)
+            + outcome.rows_deleted;
+        return Ok(json!({
+            "dml": true,
+            "target_uri": outcome.target_uri,
+            "rows_affected": rows_affected,
+            "canonical_sql": expr.to_sql(),
+            "row_count": row_count,
+            "columns": columns,
+            "rows": rows,
+            "rendered_table": rendered_table,
+            "write_report": outcome.write_report,
+        }));
+    }
+
     let from_alias = extract_from_table_name(&expr);
     let mut cleanup_uris: Vec<URI> = Vec::new();
 
@@ -2218,9 +2285,20 @@ async fn rpc_expr_eval_or_sql(params: &Value) -> Result<Value> {
             return tbl.query_batches(&expr).await;
         }
 
-        // 4. `FROM 'mem://...'` URI embedded directly in SQL `TableRef`
+        // 4. Multi-table `JOIN` or URI `FROM` via `execute_uri_sql`
+        if matches!(expr, Expression::Join(_))
+            || matches!(
+                &expr,
+                Expression::Select(s)
+                    if s.from.as_deref().is_some_and(|f| matches!(f, Expression::Join(_)))
+            )
+        {
+            let outcome = yggdryl::expr::execute_uri_sql(raw_sql).await?;
+            return Ok(outcome.batches);
+        }
+
         if let Some(ref tbl_ref) = from_alias {
-            if tbl_ref.contains("://") {
+            if tbl_ref.contains("://") || tbl_ref.contains('/') || tbl_ref.contains('.') {
                 let tbl = Table::open(tbl_ref.as_str()).await?;
                 return tbl.query_batches(&expr).await;
             }
@@ -2242,10 +2320,10 @@ async fn rpc_expr_eval_or_sql(params: &Value) -> Result<Value> {
         collect_non_empty_stream(eval_stream).await
     }
     .await;
-
     for u in cleanup_uris {
         let _ = u.delete().await;
     }
+
     let mut batches = resolved_batches_res?;
 
     let mut write_report = Value::Null;
@@ -2319,6 +2397,7 @@ async fn rpc_data_read(params: &Value) -> Result<Value> {
         ..Default::default()
     };
     ropts.format.iceberg_branch = opt_str(params, "branch").map(ToString::to_string);
+    ropts.format.excel_sheet = opt_str(params, "sheet").map(ToString::to_string);
 
     let mut batches = if let Some(fmt_str) = opt_str(params, "format") {
         let fmt = parse_table_format(fmt_str)?;
@@ -2417,10 +2496,14 @@ async fn rpc_data_write(params: &Value) -> Result<Value> {
 async fn rpc_data_convert(params: &Value) -> Result<Value> {
     let src_uri = opt_str(params, "src_uri")
         .or_else(|| opt_str(params, "source_uri"))
+        .or_else(|| opt_str(params, "sourceUri"))
+        .or_else(|| opt_str(params, "source"))
         .or_else(|| opt_str(params, "from"))
         .ok_or_else(|| Error::Config("data.convert requires 'src_uri'".to_string()))?;
     let dst_uri = opt_str(params, "dst_uri")
         .or_else(|| opt_str(params, "target_uri"))
+        .or_else(|| opt_str(params, "targetUri"))
+        .or_else(|| opt_str(params, "target"))
         .or_else(|| opt_str(params, "to"))
         .ok_or_else(|| Error::Config("data.convert requires 'dst_uri'".to_string()))?;
 
@@ -2430,12 +2513,16 @@ async fn rpc_data_convert(params: &Value) -> Result<Value> {
     };
     let projection =
         opt_string_vec(params, "select").or_else(|| opt_string_vec(params, "columns"));
-    let ropts = TableReadOptions {
+    let mut ropts = TableReadOptions {
         projection,
         filter,
         limit: opt_usize(params, "limit"),
         ..Default::default()
     };
+    ropts.format.excel_sheet = opt_str(params, "source_sheet")
+        .or_else(|| opt_str(params, "sourceSheet"))
+        .or_else(|| opt_str(params, "sheet"))
+        .map(ToString::to_string);
 
     let in_stream = if let Some(sfmt) =
         opt_str(params, "src_format").or_else(|| opt_str(params, "source_format"))
@@ -2454,7 +2541,10 @@ async fn rpc_data_convert(params: &Value) -> Result<Value> {
         Table::open(dst_uri).await?
     };
 
-    let wopts = build_table_write_options(params, WriteMode::Overwrite)?;
+    let mut wopts = build_table_write_options(params, WriteMode::Overwrite)?;
+    if let Some(ts) = opt_str(params, "target_sheet").or_else(|| opt_str(params, "targetSheet")) {
+        wopts.format.excel_sheet = Some(ts.to_string());
+    }
     let rep = dst_tbl.write_arrow_stream(in_stream, &wopts).await?;
     if let Some(parts) = opt_string_vec(params, "partition_by") {
         maybe_apply_iceberg_partition_by(&dst_tbl, &parts).await?;
@@ -2516,6 +2606,184 @@ async fn rpc_data_stats(params: &Value) -> Result<Value> {
         "column_count": st.column_count,
         "total_bytes": st.total_bytes,
         "file_count": st.file_count,
+    }))
+}
+
+async fn rpc_table_compact(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let chunk_rows = opt_usize(params, "target_chunk_rows")
+        .or_else(|| opt_usize(params, "chunk_rows"))
+        .or_else(|| opt_usize(params, "chunkRows"))
+        .unwrap_or(65_536);
+    let tbl = if let Some(fmt) = opt_str(params, "format") {
+        Table::open_with_format(URI::parse(uri_str)?, parse_table_format(fmt)?)?
+    } else {
+        Table::open(uri_str).await?
+    };
+    let files_written = tbl.compact(chunk_rows).await?;
+    Ok(json!({
+        "uri": uri_str,
+        "format": tbl.format().to_string(),
+        "target_chunk_rows": chunk_rows,
+        "files_written": files_written,
+    }))
+}
+
+async fn rpc_fs_cat(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let parsed = URI::parse(uri_str)?;
+    let mut bytes = parsed.read_decoded_bytes().await?;
+    if let Some(max_b) = opt_usize(params, "max_bytes").or_else(|| opt_usize(params, "maxBytes")) {
+        if bytes.len() > max_b {
+            bytes.truncate(max_b);
+        }
+    }
+    let byte_length = bytes.len();
+    let hash = format!("{:016x}", yggdryl::xxhash::xxh3_64(&bytes));
+    let hint = opt_str(params, "encoding")
+        .map(ToString::to_string)
+        .or_else(|| parsed.media_type().charset);
+    let text = yggdryl::media::decode_bytes_to_utf8_string(bytes, hint.as_deref());
+    Ok(json!({
+        "uri": uri_str,
+        "text": text,
+        "byte_length": byte_length,
+        "media_type": parsed.media_type().to_string(),
+        "xxh3_64": hash,
+    }))
+}
+
+async fn rpc_fs_put(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let dst = URI::parse(uri_str)?;
+    let payload: Vec<u8> = if let Some(inp) = opt_str(params, "input_uri").or_else(|| opt_str(params, "inputUri")) {
+        URI::parse(inp)?.read_bytes().await?
+    } else if let Some(c) = opt_str(params, "content") {
+        c.as_bytes().to_vec()
+    } else {
+        Vec::new()
+    };
+    let hash = format!("{:016x}", yggdryl::xxhash::xxh3_64(&payload));
+    dst.write_bytes(&payload).await?;
+    Ok(json!({
+        "uri": uri_str,
+        "bytes_written": payload.len(),
+        "xxh3_64": hash,
+    }))
+}
+
+async fn rpc_fs_cp(params: &Value) -> Result<Value> {
+    let src_str = required_str(params, "source")?;
+    let dst_str = required_str(params, "target")?;
+    let recursive = opt_bool(params, "recursive").unwrap_or(false);
+    let src = URI::parse(src_str)?;
+    let dst = URI::parse(dst_str)?;
+    let mut files_copied = 0usize;
+    let mut bytes_copied = 0u64;
+    if recursive && src.is_dir_like() {
+        let mut st = src.ls(true).await?;
+        let base_p = src.effective_target_path();
+        let base_clean = base_p.trim_end_matches('/');
+        while let Some(item) = st.next().await {
+            let leaf = item?;
+            let eff = leaf.effective_target_path();
+            if eff.ends_with('/') {
+                continue;
+            }
+            let rel = eff
+                .strip_prefix(&format!("{base_clean}/"))
+                .unwrap_or_else(|| eff.rsplit('/').next().unwrap_or(&eff));
+            let target_leaf = dst.join(rel)?;
+            let data = leaf.read_bytes().await?;
+            bytes_copied += data.len() as u64;
+            target_leaf.write_bytes(&data).await?;
+            files_copied += 1;
+        }
+    } else {
+        let data = src.read_bytes().await?;
+        bytes_copied = data.len() as u64;
+        dst.write_bytes(&data).await?;
+        files_copied = 1;
+    }
+    Ok(json!({
+        "source": src_str,
+        "target": dst_str,
+        "files_copied": files_copied,
+        "bytes_copied": bytes_copied,
+    }))
+}
+
+async fn rpc_fs_mv(params: &Value) -> Result<Value> {
+    let cp = rpc_fs_cp(&json!({
+        "source": required_str(params, "source")?,
+        "target": required_str(params, "target")?,
+        "recursive": true,
+    }))
+    .await?;
+    let src = URI::parse(required_str(params, "source")?)?;
+    let _ = src.delete().await;
+    Ok(json!({
+        "source": required_str(params, "source")?,
+        "target": required_str(params, "target")?,
+        "moved": true,
+        "copy": cp,
+    }))
+}
+
+async fn rpc_fs_rm(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let u = URI::parse(uri_str)?;
+    let deleted = u.delete().await?;
+    Ok(json!({
+        "uri": uri_str,
+        "deleted": deleted,
+    }))
+}
+
+async fn rpc_fs_stat(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let u = URI::parse(uri_str)?;
+    let hdrs = u.headers().await.unwrap_or_default();
+    let bytes_opt = u.read_bytes().await.ok();
+    let exists = bytes_opt.is_some();
+    let byte_length = bytes_opt.as_ref().map(|b| b.len());
+    let xxh3 = bytes_opt
+        .as_ref()
+        .map(|b| format!("{:016x}", yggdryl::xxhash::xxh3_64(b)));
+    let hdr_map: BTreeMap<String, String> = hdrs
+        .to_arrow_metadata_bounded(yggdryl::http::MAX_METADATA_BYTES)
+        .into_iter()
+        .collect();
+    Ok(json!({
+        "uri": uri_str,
+        "exists": exists,
+        "byte_length": byte_length,
+        "media_type": u.media_type().to_string(),
+        "xxh3_64": xxh3,
+        "headers": hdr_map,
+    }))
+}
+
+async fn rpc_fs_hash(params: &Value) -> Result<Value> {
+    let uri_str = required_str(params, "uri")?;
+    let seed = params
+        .get("seed")
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0);
+    let u = URI::parse(uri_str)?;
+    let st = u
+        .read_stream(&yggdryl::uri::StreamBatchConfig::default())
+        .await?;
+    let (h64, h128, total_bytes) = yggdryl::xxhash::hash_byte_stream_xxh3(st, seed).await?;
+    Ok(json!({
+        "uri": uri_str,
+        "seed": seed,
+        "bytes": total_bytes,
+        "xxh3_64": format!("{h64:016x}"),
+        "xxh3_128": format!("{h128:032x}"),
     }))
 }
 
@@ -3183,6 +3451,7 @@ fn extension_for_table_format(fmt: TableFormat) -> &'static str {
         TableFormat::JsonLines => "jsonl",
         TableFormat::Dram => "arrow",
         TableFormat::Iceberg => "iceberg",
+        TableFormat::Excel => "xlsx",
     }
 }
 
@@ -3615,6 +3884,7 @@ fn parse_table_format(raw: &str) -> Result<TableFormat> {
         "tsv" => Ok(TableFormat::Tsv),
         "json" => Ok(TableFormat::Json),
         "jsonl" | "ndjson" | "jsonlines" => Ok(TableFormat::JsonLines),
+        "excel" | "xlsx" | "xlsm" => Ok(TableFormat::Excel),
         other => Err(Error::Config(format!("unsupported table format '{other}'"))),
     }
 }
@@ -3747,6 +4017,7 @@ fn build_table_write_options(params: &Value, default_mode: WriteMode) -> Result<
     };
     wopts.format.compression = parse_table_compression(opt_str(params, "compression"));
     wopts.format.iceberg_branch = opt_str(params, "branch").map(ToString::to_string);
+    wopts.format.excel_sheet = opt_str(params, "sheet").map(ToString::to_string);
     Ok(wopts)
 }
 

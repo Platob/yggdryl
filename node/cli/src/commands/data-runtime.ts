@@ -58,6 +58,7 @@ export async function runDataRead(
   uri: string,
   opts: {
     format?: string;
+    sheet?: string;
     where?: string;
     select?: string[];
     limit?: number;
@@ -76,6 +77,7 @@ export async function runDataRead(
     {
       uri,
       format: opts.format,
+      ...(opts.sheet ? { sheet: opts.sheet } : {}),
       where: opts.where,
       select: opts.select,
       limit: opts.limit,
@@ -104,6 +106,7 @@ export async function runDataWrite(
   opts: {
     input?: string;
     format?: string;
+    sheet?: string;
     mode?: string;
     by?: string;
     orderBy?: string;
@@ -122,6 +125,7 @@ export async function runDataWrite(
       uri,
       rows,
       format: opts.format,
+      ...(opts.sheet ? { sheet: opts.sheet } : {}),
       mode: opts.mode ?? "append",
       by: byCols && byCols.length > 1 ? byCols : opts.by,
       byColumns: byCols,
@@ -154,6 +158,7 @@ export async function runDataConvert(
   opts: {
     sourceFormat?: string;
     targetFormat?: string;
+    sheet?: string;
     mode?: string;
     by?: string;
     orderBy?: string;
@@ -178,6 +183,7 @@ export async function runDataConvert(
       source_format: opts.sourceFormat,
       targetFormat: opts.targetFormat,
       target_format: opts.targetFormat,
+      ...(opts.sheet ? { sheet: opts.sheet } : {}),
       mode: opts.mode ?? "overwrite",
       by: byCols && byCols.length > 1 ? byCols : opts.by,
       byColumns: byCols,
@@ -208,11 +214,11 @@ export async function runDataConvert(
 export async function runDataSchema(
   ctx: CliContext,
   uri: string,
-  opts: { format?: string; json?: boolean },
+  opts: { format?: string; sheet?: string; json?: boolean },
 ): Promise<void> {
   const result = await ctx.transport.call<Record<string, unknown>>(
     "data.schema",
-    { uri, format: opts.format },
+    { uri, format: opts.format, ...(opts.sheet ? { sheet: opts.sheet } : {}) },
     ctx.rpcOptions(),
   );
 
@@ -250,11 +256,11 @@ export async function runDataSchema(
 export async function runDataStats(
   ctx: CliContext,
   uri: string,
-  opts: { format?: string; json?: boolean },
+  opts: { format?: string; sheet?: string; json?: boolean },
 ): Promise<void> {
   const result = await ctx.transport.call<Record<string, unknown>>(
     "data.stats",
-    { uri, format: opts.format },
+    { uri, format: opts.format, ...(opts.sheet ? { sheet: opts.sheet } : {}) },
     ctx.rpcOptions(),
   );
 
