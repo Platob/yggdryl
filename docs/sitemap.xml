@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://platob.github.io/yggdryl/index.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/getting-started.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/architecture.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/hardware-and-placement.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/engine-and-memory-ledger.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/agents-and-a2a.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/universal-data-io.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/duckdb-sql-and-expressions.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/apache-iceberg-v3.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/uri-aws-and-cloud.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/node-wasm-and-interop.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/cli-reference.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/api-openai-mcp.html</loc></url>
+  <url><loc>https://platob.github.io/yggdryl/playground.html</loc></url>
+</urlset>

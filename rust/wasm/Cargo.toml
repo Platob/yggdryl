@@ -1,0 +1,25 @@
+[package]
+name = "yggdryl-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "yggdryl_wasm"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+yggdryl = { path = "../core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures-util = "0.3"
+arrow-array = "60"
+arrow-schema = "60"
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["rt", "macros", "sync", "time"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "sync", "time"] }

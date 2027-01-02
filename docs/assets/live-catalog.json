@@ -1,0 +1,1627 @@
+{
+  "generatedAtIso": "2027-01-02T05:43:29.594Z",
+  "wasmAbiVersion": 1,
+  "hardwareProfiles": {
+    "apple_m4_max_64g": {
+      "label": "16-inch MacBook Pro — Apple M4 Max (64 GB Unified + 378 GB Free SSD)",
+      "recommendations": [
+        {
+          "plan": {
+            "device_layers": 64,
+            "estimated_decode_tok_per_sec": 31.78,
+            "estimated_prefill_tok_per_sec": 582.7,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 83.81340026855469,
+            "kv_cache_bytes": 18253611008,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "gemma3-27b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 131072,
+            "speculative_method": "li_li_corr",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "gemma3-27b-q4 [whole_in_device]: 31.8 tok/s decode (583 tok/s prefill), ctx 128K of 128K @ q8_0, VRAM=32921 MiB / RAM=0 MiB / SSD=0 MiB, intel=83.8",
+            "usable_interactive": true,
+            "vram_bytes": 34520719872
+          },
+          "rank": 1,
+          "rationale": "#1 [usable interactive tier (>=10 tok/s)]: 'gemma3-27b-q4' -> whole_in_device @ 31.8 tok/s, ctx 128K of 128K, intel 83.8",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Google Gemma 3 27B Instruct (Q4_K_M GGUF)",
+            "family": "gemma",
+            "id": "gemma3-27b-q4",
+            "location": {
+              "filename": "google_gemma-3-27b-it-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/google_gemma-3-27b-it-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "google/gemma-3-27b-it"
+            },
+            "params_millions": 27000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 48,
+            "estimated_decode_tok_per_sec": 232.23,
+            "estimated_prefill_tok_per_sec": 4922.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 78.63419342041016,
+            "kv_cache_bytes": 13690208256,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "qwen3-30b-a3b-q8",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 262144,
+            "speculative_method": "d_flash2",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-30b-a3b-q8 [whole_in_device]: 232.2 tok/s decode (4922 tok/s prefill), ctx 256K of 256K @ q8_0, VRAM=44025 MiB / RAM=0 MiB / SSD=0 MiB, intel=78.6",
+            "usable_interactive": true,
+            "vram_bytes": 46163567120
+          },
+          "rank": 2,
+          "rationale": "#2 [usable interactive tier (>=10 tok/s)]: 'qwen3-30b-a3b-q8' -> whole_in_device @ 232.2 tok/s, ctx 256K of 256K, intel 78.6",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 30B-A3B MoE (Q8_0 GGUF)",
+            "family": "qwen3_moe",
+            "id": "qwen3-30b-a3b-q8",
+            "location": {
+              "filename": "Qwen3-30B-A3B-Q8_0.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-30B-A3B"
+            },
+            "params_millions": 30500,
+            "precision": "q8_0"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 48,
+            "estimated_decode_tok_per_sec": 277.72,
+            "estimated_prefill_tok_per_sec": 5215.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 77.1500015258789,
+            "kv_cache_bytes": 25769803776,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "nemotron3-30b-a3b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 262144,
+            "speculative_method": "mtp",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "nemotron3-30b-a3b-q4 [whole_in_device]: 277.7 tok/s decode (5215 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=41806 MiB / RAM=0 MiB / SSD=0 MiB, intel=77.2",
+            "usable_interactive": true,
+            "vram_bytes": 43836912640
+          },
+          "rank": 3,
+          "rationale": "#3 [usable interactive tier (>=10 tok/s)]: 'nemotron3-30b-a3b-q4' -> whole_in_device @ 277.7 tok/s, ctx 256K of 256K, intel 77.2",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "NVIDIA Nemotron-3 30B-A3B MoE (Q4_K_M GGUF)",
+            "family": "nemotron",
+            "id": "nemotron3-30b-a3b-q4",
+            "location": {
+              "filename": "Nemotron-3-30B-A3B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "nvidia/Nemotron-3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "nvidia/Nemotron-3-30B-A3B"
+            },
+            "params_millions": 30000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 32,
+            "estimated_decode_tok_per_sec": 50.55,
+            "estimated_prefill_tok_per_sec": 1219.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 72.6500015258789,
+            "kv_cache_bytes": 4294967296,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "mixtral-8x7b-q4",
+            "native_context_tokens": 32768,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "mixtral-8x7b-q4 [whole_in_device]: 50.5 tok/s decode (1219 tok/s prefill), ctx 32K of 32K @ fp16, VRAM=30881 MiB / RAM=0 MiB / SSD=0 MiB, intel=72.7",
+            "usable_interactive": true,
+            "vram_bytes": 32382076160
+          },
+          "rank": 4,
+          "rationale": "#4 [usable interactive tier (>=10 tok/s)]: 'mixtral-8x7b-q4' -> whole_in_device @ 50.5 tok/s, ctx 32K of 32K, intel 72.7",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 32768,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Mixtral 8x7B Instruct (Q4_K_M GGUF)",
+            "family": "mixtral",
+            "id": "mixtral-8x7b-q4",
+            "location": {
+              "filename": "mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "mistralai/Mixtral-8x7B-Instruct-v0.1"
+            },
+            "params_millions": 46700,
+            "precision": "q4_k_m"
+          }
+        }
+      ],
+      "qwen3_30b_a3b_q4_plan": {
+        "device_layers": 48,
+        "estimated_decode_tok_per_sec": 377.12,
+        "estimated_prefill_tok_per_sec": 5130.5,
+        "host_ram_bytes": 0,
+        "host_ram_layers": 0,
+        "intelligence_index": 78.1500015258789,
+        "kv_cache_bytes": 25769803776,
+        "kv_precision": "fp16",
+        "mode": {
+          "kind": "whole_in_device"
+        },
+        "model_id": "qwen3-30b-a3b-q4",
+        "native_context_tokens": 262144,
+        "resident_experts_pct": 100,
+        "served_context_tokens": 262144,
+        "speculative_method": "d_flash2",
+        "ssd_layers": 0,
+        "ssd_streamed_bytes": 0,
+        "summary": "qwen3-30b-a3b-q4 [whole_in_device]: 377.1 tok/s decode (5130 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=42092 MiB / RAM=0 MiB / SSD=0 MiB, intel=78.2",
+        "usable_interactive": true,
+        "vram_bytes": 44136912640
+      }
+    },
+    "rtx4090_workstation": {
+      "label": "Workstation — RTX 4090 (24 GB VRAM + 64 GB DDR5 + Gen4 NVMe)",
+      "recommendations": [
+        {
+          "plan": {
+            "device_layers": 64,
+            "estimated_decode_tok_per_sec": 73.35,
+            "estimated_prefill_tok_per_sec": 904.2,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 82.29869842529297,
+            "kv_cache_bytes": 4831838208,
+            "kv_precision": "q4_0",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "gemma3-27b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 65536,
+            "speculative_method": "li_li_corr",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "gemma3-27b-q4 [whole_in_device]: 73.3 tok/s decode (904 tok/s prefill), ctx 64K of 128K @ q4_0, VRAM=20121 MiB / RAM=0 MiB / SSD=0 MiB, intel=82.3",
+            "usable_interactive": true,
+            "vram_bytes": 21098947072
+          },
+          "rank": 1,
+          "rationale": "#1 [usable interactive tier (>=10 tok/s)]: 'gemma3-27b-q4' -> whole_in_device @ 73.3 tok/s, ctx 64K of 128K, intel 82.3",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Google Gemma 3 27B Instruct (Q4_K_M GGUF)",
+            "family": "gemma",
+            "id": "gemma3-27b-q4",
+            "location": {
+              "filename": "google_gemma-3-27b-it-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/google_gemma-3-27b-it-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "google/gemma-3-27b-it"
+            },
+            "params_millions": 27000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 33,
+            "estimated_decode_tok_per_sec": 285.34,
+            "estimated_prefill_tok_per_sec": 7293.1,
+            "host_ram_bytes": 10218717385,
+            "host_ram_layers": 15,
+            "intelligence_index": 78.63419342041016,
+            "kv_cache_bytes": 1711276032,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "qwen3-30b-a3b-q8",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "d_flash2",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-30b-a3b-q8 [device_plus_host_ram]: 285.3 tok/s decode (7293 tok/s prefill), ctx 32K of 256K @ q8_0, VRAM=22855 MiB / RAM=9745 MiB / SSD=0 MiB, intel=78.6",
+            "usable_interactive": true,
+            "vram_bytes": 23965917511
+          },
+          "rank": 2,
+          "rationale": "#2 [usable interactive tier (>=10 tok/s)]: 'qwen3-30b-a3b-q8' -> device_plus_host_ram @ 285.3 tok/s, ctx 32K of 256K, intel 78.6",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 30B-A3B MoE (Q8_0 GGUF)",
+            "family": "qwen3_moe",
+            "id": "qwen3-30b-a3b-q8",
+            "location": {
+              "filename": "Qwen3-30B-A3B-Q8_0.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-30B-A3B"
+            },
+            "params_millions": 30500,
+            "precision": "q8_0"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 48,
+            "estimated_decode_tok_per_sec": 683.76,
+            "estimated_prefill_tok_per_sec": 8131.1,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 75.45269775390625,
+            "kv_cache_bytes": 3623878656,
+            "kv_precision": "q4_0",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "nemotron3-30b-a3b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 131072,
+            "speculative_method": "mtp",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "nemotron3-30b-a3b-q4 [whole_in_device]: 683.8 tok/s decode (8131 tok/s prefill), ctx 128K of 256K @ q4_0, VRAM=20686 MiB / RAM=0 MiB / SSD=0 MiB, intel=75.5",
+            "usable_interactive": true,
+            "vram_bytes": 21690987520
+          },
+          "rank": 3,
+          "rationale": "#3 [usable interactive tier (>=10 tok/s)]: 'nemotron3-30b-a3b-q4' -> whole_in_device @ 683.8 tok/s, ctx 128K of 256K, intel 75.5",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "NVIDIA Nemotron-3 30B-A3B MoE (Q4_K_M GGUF)",
+            "family": "nemotron",
+            "id": "nemotron3-30b-a3b-q4",
+            "location": {
+              "filename": "Nemotron-3-30B-A3B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "nvidia/Nemotron-3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "nvidia/Nemotron-3-30B-A3B"
+            },
+            "params_millions": 30000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 25,
+            "estimated_decode_tok_per_sec": 62.97,
+            "estimated_prefill_tok_per_sec": 1826.3,
+            "host_ram_bytes": 6402892729,
+            "host_ram_layers": 7,
+            "intelligence_index": 72.3593978881836,
+            "kv_cache_bytes": 2281701376,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "mixtral-8x7b-q4",
+            "native_context_tokens": 32768,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "mixtral-8x7b-q4 [device_plus_host_ram]: 63.0 tok/s decode (1826 tok/s prefill), ctx 32K of 32K @ q8_0, VRAM=22855 MiB / RAM=6106 MiB / SSD=0 MiB, intel=72.4",
+            "usable_interactive": true,
+            "vram_bytes": 23965917511
+          },
+          "rank": 4,
+          "rationale": "#4 [usable interactive tier (>=10 tok/s)]: 'mixtral-8x7b-q4' -> device_plus_host_ram @ 63.0 tok/s, ctx 32K of 32K, intel 72.4",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 32768,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Mixtral 8x7B Instruct (Q4_K_M GGUF)",
+            "family": "mixtral",
+            "id": "mixtral-8x7b-q4",
+            "location": {
+              "filename": "mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "mistralai/Mixtral-8x7B-Instruct-v0.1"
+            },
+            "params_millions": 46700,
+            "precision": "q4_k_m"
+          }
+        }
+      ],
+      "qwen3_30b_a3b_q4_plan": {
+        "device_layers": 48,
+        "estimated_decode_tok_per_sec": 927.46,
+        "estimated_prefill_tok_per_sec": 7998,
+        "host_ram_bytes": 0,
+        "host_ram_layers": 0,
+        "intelligence_index": 76.43070220947266,
+        "kv_cache_bytes": 3623878656,
+        "kv_precision": "q4_0",
+        "mode": {
+          "kind": "whole_in_device"
+        },
+        "model_id": "qwen3-30b-a3b-q4",
+        "native_context_tokens": 262144,
+        "resident_experts_pct": 100,
+        "served_context_tokens": 131072,
+        "speculative_method": "d_flash2",
+        "ssd_layers": 0,
+        "ssd_streamed_bytes": 0,
+        "summary": "qwen3-30b-a3b-q4 [whole_in_device]: 927.5 tok/s decode (7998 tok/s prefill), ctx 128K of 256K @ q4_0, VRAM=20972 MiB / RAM=0 MiB / SSD=0 MiB, intel=76.4",
+        "usable_interactive": true,
+        "vram_bytes": 21990987520
+      }
+    },
+    "apple_m4_max_128g": {
+      "label": "Mac Studio — Apple M4 Max (128 GB Unified Memory + 1.5 TB Free SSD)",
+      "recommendations": [
+        {
+          "plan": {
+            "device_layers": 64,
+            "estimated_decode_tok_per_sec": 31.32,
+            "estimated_prefill_tok_per_sec": 582.2,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 84.1500015258789,
+            "kv_cache_bytes": 34359738368,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "gemma3-27b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 131072,
+            "speculative_method": "li_li_corr",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "gemma3-27b-q4 [whole_in_device]: 31.3 tok/s decode (582 tok/s prefill), ctx 128K of 128K @ fp16, VRAM=48281 MiB / RAM=0 MiB / SSD=0 MiB, intel=84.2",
+            "usable_interactive": true,
+            "vram_bytes": 50626847232
+          },
+          "rank": 1,
+          "rationale": "#1 [usable interactive tier (>=10 tok/s)]: 'gemma3-27b-q4' -> whole_in_device @ 31.3 tok/s, ctx 128K of 128K, intel 84.2",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Google Gemma 3 27B Instruct (Q4_K_M GGUF)",
+            "family": "gemma",
+            "id": "gemma3-27b-q4",
+            "location": {
+              "filename": "google_gemma-3-27b-it-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/google_gemma-3-27b-it-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "google/gemma-3-27b-it"
+            },
+            "params_millions": 27000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 48,
+            "estimated_decode_tok_per_sec": 226.01,
+            "estimated_prefill_tok_per_sec": 4908.1,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 78.94999694824219,
+            "kv_cache_bytes": 25769803776,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "qwen3-30b-a3b-q8",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 262144,
+            "speculative_method": "d_flash2",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-30b-a3b-q8 [whole_in_device]: 226.0 tok/s decode (4908 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=55545 MiB / RAM=0 MiB / SSD=0 MiB, intel=78.9",
+            "usable_interactive": true,
+            "vram_bytes": 58243162640
+          },
+          "rank": 2,
+          "rationale": "#2 [usable interactive tier (>=10 tok/s)]: 'qwen3-30b-a3b-q8' -> whole_in_device @ 226.0 tok/s, ctx 256K of 256K, intel 78.9",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 30B-A3B MoE (Q8_0 GGUF)",
+            "family": "qwen3_moe",
+            "id": "qwen3-30b-a3b-q8",
+            "location": {
+              "filename": "Qwen3-30B-A3B-Q8_0.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-30B-A3B"
+            },
+            "params_millions": 30500,
+            "precision": "q8_0"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 48,
+            "estimated_decode_tok_per_sec": 277.72,
+            "estimated_prefill_tok_per_sec": 5215.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 77.1500015258789,
+            "kv_cache_bytes": 25769803776,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "nemotron3-30b-a3b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 262144,
+            "speculative_method": "mtp",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "nemotron3-30b-a3b-q4 [whole_in_device]: 277.7 tok/s decode (5215 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=41806 MiB / RAM=0 MiB / SSD=0 MiB, intel=77.2",
+            "usable_interactive": true,
+            "vram_bytes": 43836912640
+          },
+          "rank": 3,
+          "rationale": "#3 [usable interactive tier (>=10 tok/s)]: 'nemotron3-30b-a3b-q4' -> whole_in_device @ 277.7 tok/s, ctx 256K of 256K, intel 77.2",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "NVIDIA Nemotron-3 30B-A3B MoE (Q4_K_M GGUF)",
+            "family": "nemotron",
+            "id": "nemotron3-30b-a3b-q4",
+            "location": {
+              "filename": "Nemotron-3-30B-A3B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "nvidia/Nemotron-3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "nvidia/Nemotron-3-30B-A3B"
+            },
+            "params_millions": 30000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 32,
+            "estimated_decode_tok_per_sec": 50.55,
+            "estimated_prefill_tok_per_sec": 1219.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 72.6500015258789,
+            "kv_cache_bytes": 4294967296,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "mixtral-8x7b-q4",
+            "native_context_tokens": 32768,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "mixtral-8x7b-q4 [whole_in_device]: 50.5 tok/s decode (1219 tok/s prefill), ctx 32K of 32K @ fp16, VRAM=30881 MiB / RAM=0 MiB / SSD=0 MiB, intel=72.7",
+            "usable_interactive": true,
+            "vram_bytes": 32382076160
+          },
+          "rank": 4,
+          "rationale": "#4 [usable interactive tier (>=10 tok/s)]: 'mixtral-8x7b-q4' -> whole_in_device @ 50.5 tok/s, ctx 32K of 32K, intel 72.7",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 32768,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Mixtral 8x7B Instruct (Q4_K_M GGUF)",
+            "family": "mixtral",
+            "id": "mixtral-8x7b-q4",
+            "location": {
+              "filename": "mixtral-8x7b-instruct-v0.1.Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "TheBloke/Mixtral-8x7B-Instruct-v0.1-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "mistralai/Mixtral-8x7B-Instruct-v0.1"
+            },
+            "params_millions": 46700,
+            "precision": "q4_k_m"
+          }
+        }
+      ],
+      "qwen3_30b_a3b_q4_plan": {
+        "device_layers": 48,
+        "estimated_decode_tok_per_sec": 377.12,
+        "estimated_prefill_tok_per_sec": 5130.5,
+        "host_ram_bytes": 0,
+        "host_ram_layers": 0,
+        "intelligence_index": 78.1500015258789,
+        "kv_cache_bytes": 25769803776,
+        "kv_precision": "fp16",
+        "mode": {
+          "kind": "whole_in_device"
+        },
+        "model_id": "qwen3-30b-a3b-q4",
+        "native_context_tokens": 262144,
+        "resident_experts_pct": 100,
+        "served_context_tokens": 262144,
+        "speculative_method": "d_flash2",
+        "ssd_layers": 0,
+        "ssd_streamed_bytes": 0,
+        "summary": "qwen3-30b-a3b-q4 [whole_in_device]: 377.1 tok/s decode (5130 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=42092 MiB / RAM=0 MiB / SSD=0 MiB, intel=78.2",
+        "usable_interactive": true,
+        "vram_bytes": 44136912640
+      }
+    },
+    "consumer_laptop_8g": {
+      "label": "Laptop — RTX 4060 Mobile (8 GB VRAM + 16 GB RAM + 640 GB SSD)",
+      "recommendations": [
+        {
+          "plan": {
+            "device_layers": 16,
+            "estimated_decode_tok_per_sec": 79.73,
+            "estimated_prefill_tok_per_sec": 2262.9,
+            "host_ram_bytes": 12089745726,
+            "host_ram_layers": 32,
+            "intelligence_index": 77.83740234375,
+            "kv_cache_bytes": 1711276032,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "qwen3-30b-a3b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-30b-a3b-q4 [device_plus_host_ram]: 79.7 tok/s decode (2263 tok/s prefill), ctx 32K of 256K @ q8_0, VRAM=7618 MiB / RAM=11529 MiB / SSD=0 MiB, intel=77.8",
+            "usable_interactive": true,
+            "vram_bytes": 7988639170
+          },
+          "rank": 1,
+          "rationale": "#1 [usable interactive tier (>=10 tok/s)]: 'qwen3-30b-a3b-q4' -> device_plus_host_ram @ 79.7 tok/s, ctx 32K of 256K, intel 77.8",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 30B-A3B MoE (Q4_K_M GGUF)",
+            "family": "qwen3_moe",
+            "id": "qwen3-30b-a3b-q4",
+            "location": {
+              "filename": "Qwen3-30B-A3B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-30B-A3B"
+            },
+            "params_millions": 30500,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 17,
+            "estimated_decode_tok_per_sec": 85.55,
+            "estimated_prefill_tok_per_sec": 2309.7,
+            "host_ram_bytes": 11789745726,
+            "host_ram_layers": 31,
+            "intelligence_index": 76.84140014648438,
+            "kv_cache_bytes": 1711276032,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "nemotron3-30b-a3b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "nemotron3-30b-a3b-q4 [device_plus_host_ram]: 85.5 tok/s decode (2310 tok/s prefill), ctx 32K of 256K @ q8_0, VRAM=7618 MiB / RAM=11243 MiB / SSD=0 MiB, intel=76.8",
+            "usable_interactive": true,
+            "vram_bytes": 7988639170
+          },
+          "rank": 2,
+          "rationale": "#2 [usable interactive tier (>=10 tok/s)]: 'nemotron3-30b-a3b-q4' -> device_plus_host_ram @ 85.5 tok/s, ctx 32K of 256K, intel 76.8",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "NVIDIA Nemotron-3 30B-A3B MoE (Q4_K_M GGUF)",
+            "family": "nemotron",
+            "id": "nemotron3-30b-a3b-q4",
+            "location": {
+              "filename": "Nemotron-3-30B-A3B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "nvidia/Nemotron-3-30B-A3B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "nvidia/Nemotron-3-30B-A3B"
+            },
+            "params_millions": 30000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 21,
+            "estimated_decode_tok_per_sec": 27.32,
+            "estimated_prefill_tok_per_sec": 793.6,
+            "host_ram_bytes": 3072671070,
+            "host_ram_layers": 11,
+            "intelligence_index": 71.66219329833984,
+            "kv_cache_bytes": 2281701376,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "qwen3-8b-q8",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "d_flash",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-8b-q8 [device_plus_host_ram]: 27.3 tok/s decode (794 tok/s prefill), ctx 32K of 128K @ q8_0, VRAM=7618 MiB / RAM=2930 MiB / SSD=0 MiB, intel=71.7",
+            "usable_interactive": true,
+            "vram_bytes": 7988639170
+          },
+          "rank": 3,
+          "rationale": "#3 [usable interactive tier (>=10 tok/s)]: 'qwen3-8b-q8' -> device_plus_host_ram @ 27.3 tok/s, ctx 32K of 128K, intel 71.7",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 8B Instruct (Q8_0 GGUF)",
+            "family": "qwen3",
+            "id": "qwen3-8b-q8",
+            "location": {
+              "filename": "Qwen3-8B-Q8_0.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-8B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-8B"
+            },
+            "params_millions": 8200,
+            "precision": "q8_0"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 32,
+            "estimated_decode_tok_per_sec": 69.12,
+            "estimated_prefill_tok_per_sec": 900.5,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 67.6500015258789,
+            "kv_cache_bytes": 1073741824,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "llama3-8b-q4",
+            "native_context_tokens": 8192,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 8192,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "llama3-8b-q4 [whole_in_device]: 69.1 tok/s decode (900 tok/s prefill), ctx 8K of 8K @ fp16, VRAM=5665 MiB / RAM=0 MiB / SSD=0 MiB, intel=67.7",
+            "usable_interactive": true,
+            "vram_bytes": 5940850688
+          },
+          "rank": 4,
+          "rationale": "#4 [usable interactive tier (>=10 tok/s)]: 'llama3-8b-q4' -> whole_in_device @ 69.1 tok/s, ctx 8K of 8K, intel 67.7",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 8192,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Meta Llama 3.1 8B Instruct (Q4_K_M GGUF)",
+            "family": "llama",
+            "id": "llama3-8b-q4",
+            "location": {
+              "filename": "Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "unsloth/Meta-Llama-3.1-8B-Instruct"
+            },
+            "params_millions": 8000,
+            "precision": "q4_k_m"
+          }
+        }
+      ],
+      "qwen3_30b_a3b_q4_plan": {
+        "device_layers": 16,
+        "estimated_decode_tok_per_sec": 79.73,
+        "estimated_prefill_tok_per_sec": 2262.9,
+        "host_ram_bytes": 12089745726,
+        "host_ram_layers": 32,
+        "intelligence_index": 77.83740234375,
+        "kv_cache_bytes": 1711276032,
+        "kv_precision": "q8_0",
+        "mode": {
+          "kind": "device_plus_host_ram"
+        },
+        "model_id": "qwen3-30b-a3b-q4",
+        "native_context_tokens": 262144,
+        "resident_experts_pct": 100,
+        "served_context_tokens": 32768,
+        "speculative_method": "prompt_lookup",
+        "ssd_layers": 0,
+        "ssd_streamed_bytes": 0,
+        "summary": "qwen3-30b-a3b-q4 [device_plus_host_ram]: 79.7 tok/s decode (2263 tok/s prefill), ctx 32K of 256K @ q8_0, VRAM=7618 MiB / RAM=11529 MiB / SSD=0 MiB, intel=77.8",
+        "usable_interactive": true,
+        "vram_bytes": 7988639170
+      }
+    },
+    "dual_h100_server": {
+      "label": "AI Node — Dual H100 (160 GB HBM3 + 512 GB DDR5 + Gen5 NVMe)",
+      "recommendations": [
+        {
+          "plan": {
+            "device_layers": 24,
+            "estimated_decode_tok_per_sec": 27.8,
+            "estimated_prefill_tok_per_sec": 1144.3,
+            "host_ram_bytes": 243981698765,
+            "host_ram_layers": 37,
+            "intelligence_index": 94.27140045166016,
+            "kv_cache_bytes": 1087373312,
+            "kv_precision": "q8_0",
+            "mode": {
+              "kind": "device_plus_host_ram"
+            },
+            "model_id": "deepseek-v3-671b-a37b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 32768,
+            "speculative_method": "mtp",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "deepseek-v3-671b-a37b-q4 [device_plus_host_ram]: 27.8 tok/s decode (1144 tok/s prefill), ctx 32K of 128K @ q8_0, VRAM=152371 MiB / RAM=232679 MiB / SSD=0 MiB, intel=94.3",
+            "usable_interactive": true,
+            "vram_bytes": 159772783411
+          },
+          "rank": 1,
+          "rationale": "#1 [usable interactive tier (>=10 tok/s)]: 'deepseek-v3-671b-a37b-q4' -> device_plus_host_ram @ 27.8 tok/s, ctx 32K of 128K, intel 94.3",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "DeepSeek-V3 671B-A37B MoE (Q4_K_M GGUF)",
+            "family": "deep_seek",
+            "id": "deepseek-v3-671b-a37b-q4",
+            "location": {
+              "filename": "DeepSeek-V3-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "unsloth/DeepSeek-V3-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "deepseek-ai/DeepSeek-V3"
+            },
+            "params_millions": 671000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 94,
+            "estimated_decode_tok_per_sec": 219,
+            "estimated_prefill_tok_per_sec": 2211,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 89.63369750976562,
+            "kv_cache_bytes": 14193524736,
+            "kv_precision": "q4_0",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "qwen3-235b-a22b-q4",
+            "native_context_tokens": 262144,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 262144,
+            "speculative_method": "d_flash2",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "qwen3-235b-a22b-q4 [whole_in_device]: 219.0 tok/s decode (2211 tok/s prefill), ctx 256K of 256K @ q4_0, VRAM=148068 MiB / RAM=0 MiB / SSD=0 MiB, intel=89.6",
+            "usable_interactive": true,
+            "vram_bytes": 155260633600
+          },
+          "rank": 2,
+          "rationale": "#2 [usable interactive tier (>=10 tok/s)]: 'qwen3-235b-a22b-q4' -> whole_in_device @ 219.0 tok/s, ctx 256K of 256K, intel 89.6",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 262144,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Qwen3 235B-A22B MoE (Q4_K_M GGUF)",
+            "family": "qwen3_moe",
+            "id": "qwen3-235b-a22b-q4",
+            "location": {
+              "filename": "Qwen3-235B-A22B-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "Qwen/Qwen3-235B-A22B-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "Qwen/Qwen3-235B-A22B"
+            },
+            "params_millions": 235000,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 80,
+            "estimated_decode_tok_per_sec": 34.85,
+            "estimated_prefill_tok_per_sec": 668.8,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 84.6500015258789,
+            "kv_cache_bytes": 42949672960,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "llama3.3-70b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 131072,
+            "speculative_method": "prompt_lookup",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "llama3.3-70b-q4 [whole_in_device]: 34.9 tok/s decode (669 tok/s prefill), ctx 128K of 128K @ fp16, VRAM=81421 MiB / RAM=0 MiB / SSD=0 MiB, intel=84.7",
+            "usable_interactive": true,
+            "vram_bytes": 85376781824
+          },
+          "rank": 3,
+          "rationale": "#3 [usable interactive tier (>=10 tok/s)]: 'llama3.3-70b-q4' -> whole_in_device @ 34.9 tok/s, ctx 128K of 128K, intel 84.7",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Meta Llama 3.3 70B Instruct (Q4_K_M GGUF)",
+            "family": "llama",
+            "id": "llama3.3-70b-q4",
+            "location": {
+              "filename": "Llama-3.3-70B-Instruct-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/Llama-3.3-70B-Instruct-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "unsloth/Llama-3.3-70B-Instruct"
+            },
+            "params_millions": 70600,
+            "precision": "q4_k_m"
+          }
+        },
+        {
+          "plan": {
+            "device_layers": 64,
+            "estimated_decode_tok_per_sec": 116.24,
+            "estimated_prefill_tok_per_sec": 1747.4,
+            "host_ram_bytes": 0,
+            "host_ram_layers": 0,
+            "intelligence_index": 84.1500015258789,
+            "kv_cache_bytes": 34359738368,
+            "kv_precision": "fp16",
+            "mode": {
+              "kind": "whole_in_device"
+            },
+            "model_id": "gemma3-27b-q4",
+            "native_context_tokens": 131072,
+            "resident_experts_pct": 100,
+            "served_context_tokens": 131072,
+            "speculative_method": "li_li_corr",
+            "ssd_layers": 0,
+            "ssd_streamed_bytes": 0,
+            "summary": "gemma3-27b-q4 [whole_in_device]: 116.2 tok/s decode (1747 tok/s prefill), ctx 128K of 128K @ fp16, VRAM=48281 MiB / RAM=0 MiB / SSD=0 MiB, intel=84.2",
+            "usable_interactive": true,
+            "vram_bytes": 50626847232
+          },
+          "rank": 4,
+          "rationale": "#4 [usable interactive tier (>=10 tok/s)]: 'gemma3-27b-q4' -> whole_in_device @ 116.2 tok/s, ctx 128K of 128K, intel 84.2",
+          "spec": {
+            "capabilities": {
+              "chat": true,
+              "context_length": 131072,
+              "streaming": true,
+              "tool_calling": true
+            },
+            "cloud_fallback_id": "aws-claude-sonnet",
+            "display_name": "Google Gemma 3 27B Instruct (Q4_K_M GGUF)",
+            "family": "gemma",
+            "id": "gemma3-27b-q4",
+            "location": {
+              "filename": "google_gemma-3-27b-it-Q4_K_M.gguf",
+              "kind": "hf",
+              "repo_id": "bartowski/google_gemma-3-27b-it-GGUF",
+              "revision": "main",
+              "tokenizer_filename": "tokenizer.json",
+              "tokenizer_repo_id": "google/gemma-3-27b-it"
+            },
+            "params_millions": 27000,
+            "precision": "q4_k_m"
+          }
+        }
+      ],
+      "qwen3_30b_a3b_q4_plan": {
+        "device_layers": 48,
+        "estimated_decode_tok_per_sec": 1400.41,
+        "estimated_prefill_tok_per_sec": 15412.4,
+        "host_ram_bytes": 0,
+        "host_ram_layers": 0,
+        "intelligence_index": 78.1500015258789,
+        "kv_cache_bytes": 25769803776,
+        "kv_precision": "fp16",
+        "mode": {
+          "kind": "whole_in_device"
+        },
+        "model_id": "qwen3-30b-a3b-q4",
+        "native_context_tokens": 262144,
+        "resident_experts_pct": 100,
+        "served_context_tokens": 262144,
+        "speculative_method": "d_flash2",
+        "ssd_layers": 0,
+        "ssd_streamed_bytes": 0,
+        "summary": "qwen3-30b-a3b-q4 [whole_in_device]: 1400.4 tok/s decode (15412 tok/s prefill), ctx 256K of 256K @ fp16, VRAM=42092 MiB / RAM=0 MiB / SSD=0 MiB, intel=78.2",
+        "usable_interactive": true,
+        "vram_bytes": 44136912640
+      }
+    }
+  },
+  "placementRows": [
+    {
+      "presetLabel": "16-inch MacBook Pro — Apple M4 Max (64 GB Unified + 378 GB Free SSD)",
+      "topRecommended": "smollm2-135m-q4",
+      "qwen30bMode": "Tiered",
+      "qwen30bTokPerSec": "377.1 tok/s",
+      "qwen30bContext": "256K"
+    },
+    {
+      "presetLabel": "Workstation — RTX 4090 (24 GB VRAM + 64 GB DDR5 + Gen4 NVMe)",
+      "topRecommended": "smollm2-135m-q4",
+      "qwen30bMode": "Tiered",
+      "qwen30bTokPerSec": "927.5 tok/s",
+      "qwen30bContext": "128K"
+    },
+    {
+      "presetLabel": "Mac Studio — Apple M4 Max (128 GB Unified Memory + 1.5 TB Free SSD)",
+      "topRecommended": "smollm2-135m-q4",
+      "qwen30bMode": "Tiered",
+      "qwen30bTokPerSec": "377.1 tok/s",
+      "qwen30bContext": "256K"
+    },
+    {
+      "presetLabel": "Laptop — RTX 4060 Mobile (8 GB VRAM + 16 GB RAM + 640 GB SSD)",
+      "topRecommended": "smollm2-135m-q4",
+      "qwen30bMode": "Tiered",
+      "qwen30bTokPerSec": "79.7 tok/s",
+      "qwen30bContext": "32K"
+    },
+    {
+      "presetLabel": "AI Node — Dual H100 (160 GB HBM3 + 512 GB DDR5 + Gen5 NVMe)",
+      "topRecommended": "smollm2-135m-q4",
+      "qwen30bMode": "Tiered",
+      "qwen30bTokPerSec": "1400.4 tok/s",
+      "qwen30bContext": "256K"
+    }
+  ],
+  "dataIoTrace": {
+    "step1_overwrite": {
+      "added_columns": [],
+      "batches_written": 1,
+      "casted_columns": [],
+      "created_table": false,
+      "files_written": 1,
+      "format": "parquet",
+      "mode": "overwrite",
+      "output_bytes": 3113,
+      "rows_deleted": 0,
+      "rows_inserted": 2,
+      "rows_skipped": 0,
+      "rows_updated": 0,
+      "rows_written": 2,
+      "file": "events.parquet",
+      "compression": null,
+      "stored_bytes": 3113
+    },
+    "step2_partial_merge_by": {
+      "added_columns": [
+        "note"
+      ],
+      "batches_written": 1,
+      "casted_columns": [],
+      "created_table": false,
+      "files_written": 1,
+      "format": "parquet",
+      "mode": "merge_by",
+      "output_bytes": 3756,
+      "rows_deleted": 0,
+      "rows_inserted": 0,
+      "rows_skipped": 1,
+      "rows_updated": 1,
+      "rows_written": 1,
+      "file": "events.parquet",
+      "compression": null,
+      "stored_bytes": 3756
+    },
+    "step3_append_by": {
+      "added_columns": [],
+      "batches_written": 1,
+      "casted_columns": [],
+      "created_table": false,
+      "files_written": 1,
+      "format": "parquet",
+      "mode": "append_by",
+      "output_bytes": 3813,
+      "rows_deleted": 0,
+      "rows_inserted": 2,
+      "rows_skipped": 1,
+      "rows_updated": 0,
+      "rows_written": 2,
+      "file": "events.parquet",
+      "compression": null,
+      "stored_bytes": 3813
+    },
+    "step4_convert_gzip_jsonl": {
+      "added_columns": [],
+      "batches_written": 1,
+      "casted_columns": [],
+      "created_table": false,
+      "dst_format": "jsonlines",
+      "files_written": 1,
+      "format": "jsonlines",
+      "mode": "overwrite",
+      "output_bytes": 234,
+      "rows_deleted": 0,
+      "rows_inserted": 4,
+      "rows_skipped": 0,
+      "rows_updated": 0,
+      "rows_written": 4,
+      "src_format": "parquet",
+      "source_file": "events.parquet",
+      "target_file": "events.jsonl.gz",
+      "target_format": "jsonl",
+      "target_compression": "gzip",
+      "stored_bytes": 132
+    },
+    "final_rows": [
+      {
+        "id": 2,
+        "note": null,
+        "region": "us",
+        "tier": "silver",
+        "v": 20
+      },
+      {
+        "id": 1,
+        "note": "merged",
+        "region": "eu",
+        "tier": "gold",
+        "v": 99
+      },
+      {
+        "id": 3,
+        "note": null,
+        "region": "apac",
+        "tier": "gold",
+        "v": 35
+      },
+      {
+        "id": 4,
+        "note": null,
+        "region": "eu",
+        "tier": "bronze",
+        "v": 42
+      }
+    ]
+  },
+  "icebergTrace": {
+    "uri": "mem://docs_build/orders_v3",
+    "init": {
+      "added_columns": [],
+      "batches_written": 1,
+      "casted_columns": [],
+      "created_table": true,
+      "files_written": 1,
+      "format": "iceberg",
+      "mode": "overwrite",
+      "rows_deleted": 0,
+      "rows_inserted": 3,
+      "rows_skipped": 0,
+      "rows_updated": 0,
+      "rows_written": 3,
+      "uri": "mem://docs_build/orders_v3"
+    },
+    "branch_created": {
+      "branch": "staging",
+      "snapshot_id": 1798868609532200700,
+      "uri": "mem://docs_build/orders_v3"
+    },
+    "deletion_vector_commit": {
+      "deleted_rows": 1,
+      "uri": "mem://docs_build/orders_v3"
+    },
+    "snapshots": {
+      "current_snapshot_id": 1798868609571454500,
+      "snapshots": [
+        {
+          "added-rows": 3,
+          "first-row-id": 1,
+          "manifest-list": "metadata/snap-1798868609532200600-01a2d4eca9fc.manifest-list.json",
+          "schema-id": 0,
+          "sequence-number": 1,
+          "snapshot-id": 1798868609532200700,
+          "summary": {
+            "added-records": "3",
+            "branch": "main",
+            "operation": "append",
+            "total-data-files": "1",
+            "total-files-size": "4042",
+            "total-records": "3"
+          },
+          "timestamp-ms": 1798868609532,
+          "timestamp-ns": 1798868609532200700
+        },
+        {
+          "added-rows": 0,
+          "first-row-id": 4,
+          "manifest-list": "metadata/snap-1798868609571454400-01a2d4ecaa23.manifest-list.json",
+          "parent-snapshot-id": 1798868609532200700,
+          "schema-id": 0,
+          "sequence-number": 2,
+          "snapshot-id": 1798868609571454500,
+          "summary": {
+            "added-records": "0",
+            "branch": "main",
+            "operation": "delete",
+            "total-data-files": "1",
+            "total-files-size": "4042",
+            "total-records": "3"
+          },
+          "timestamp-ms": 1798868609571,
+          "timestamp-ns": 1798868609571454500
+        }
+      ],
+      "uri": "mem://docs_build/orders_v3"
+    },
+    "surviving_rows": [
+      {
+        "amount": 240,
+        "id": 101,
+        "region": "eu",
+        "tier": "gold"
+      },
+      {
+        "amount": 160,
+        "id": 103,
+        "region": "apac",
+        "tier": "silver"
+      }
+    ]
+  },
+  "uriExamples": [
+    {
+      "canonical": "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst",
+      "compression_codec": "zstd",
+      "display": "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst",
+      "effective_target_path": "aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst",
+      "entries": [],
+      "extension": "zst",
+      "file_name": "part-0001.parquet.zst",
+      "file_stem": "part-0001.parquet",
+      "fragment": null,
+      "full_extensions": [
+        "parquet",
+        "zst"
+      ],
+      "hash_short": "5e70fbf013e1344b",
+      "input": "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst",
+      "is_arn": true,
+      "is_compressed": true,
+      "is_tabular": true,
+      "is_url": false,
+      "is_urn": true,
+      "media_type": {
+        "charset": null,
+        "compressions": [
+          "application/zstd"
+        ],
+        "essence": "application/vnd.apache.parquet",
+        "mime": "application/vnd.apache.parquet [compressions: application/zstd]"
+      },
+      "path": "aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst",
+      "query": {},
+      "scheme": "arn",
+      "scheme_kind": "Arn",
+      "table_format": "parquet",
+      "uri": "arn:aws:s3:::yggdryl-lakehouse/events/2027/part-0001.parquet.zst"
+    },
+    {
+      "canonical": "s3://yggdryl-models/qwen3/qwen3-30b-a3b-q4_k_m.gguf",
+      "compression_codec": null,
+      "display": "s3://yggdryl-models/qwen3/qwen3-30b-a3b-q4_k_m.gguf",
+      "effective_target_path": "/qwen3/qwen3-30b-a3b-q4_k_m.gguf",
+      "entries": [],
+      "extension": "gguf",
+      "file_name": "qwen3-30b-a3b-q4_k_m.gguf",
+      "file_stem": "qwen3-30b-a3b-q4_k_m",
+      "fragment": null,
+      "full_extensions": [
+        "gguf"
+      ],
+      "hash_short": "3a5afaf9aca08e86",
+      "input": "s3://yggdryl-models/qwen3/qwen3-30b-a3b-q4_k_m.gguf",
+      "is_arn": false,
+      "is_compressed": false,
+      "is_tabular": false,
+      "is_url": true,
+      "is_urn": false,
+      "media_type": {
+        "charset": null,
+        "compressions": [],
+        "essence": "application/x-gguf",
+        "mime": "application/x-gguf"
+      },
+      "path": "/qwen3/qwen3-30b-a3b-q4_k_m.gguf",
+      "query": {},
+      "scheme": "s3",
+      "scheme_kind": "S3",
+      "table_format": null,
+      "uri": "s3://yggdryl-models/qwen3/qwen3-30b-a3b-q4_k_m.gguf"
+    },
+    {
+      "canonical": "file:///warehouse/archive.zip",
+      "compression_codec": "gzip",
+      "display": "file:///warehouse/archive.zip#tables/sales.jsonl.gz",
+      "effective_target_path": "tables/sales.jsonl.gz",
+      "entries": [],
+      "extension": "zip",
+      "file_name": "archive.zip",
+      "file_stem": "archive",
+      "fragment": "tables/sales.jsonl.gz",
+      "full_extensions": [
+        "jsonl",
+        "gz"
+      ],
+      "hash_short": "7dca48ddf8978b3e",
+      "input": "file:///warehouse/archive.zip#tables/sales.jsonl.gz",
+      "is_arn": false,
+      "is_compressed": true,
+      "is_tabular": true,
+      "is_url": true,
+      "is_urn": false,
+      "media_type": {
+        "charset": "utf-8",
+        "compressions": [
+          "application/zip",
+          "application/gzip"
+        ],
+        "essence": "application/x-ndjson",
+        "mime": "application/x-ndjson; charset=utf-8; entry=tables/sales.jsonl.gz [compressions: application/zip -> application/gzip]"
+      },
+      "path": "/warehouse/archive.zip",
+      "query": {},
+      "scheme": "file",
+      "scheme_kind": "Local",
+      "table_format": "jsonlines",
+      "uri": "file:///warehouse/archive.zip#tables/sales.jsonl.gz"
+    },
+    {
+      "canonical": "mem://analytics/session_metrics.arrow",
+      "compression_codec": null,
+      "display": "mem://analytics/session_metrics.arrow",
+      "effective_target_path": "/session_metrics.arrow",
+      "entries": [],
+      "extension": "arrow",
+      "file_name": "session_metrics.arrow",
+      "file_stem": "session_metrics",
+      "fragment": null,
+      "full_extensions": [
+        "arrow"
+      ],
+      "hash_short": "e1e430f90af92a41",
+      "input": "mem://analytics/session_metrics.arrow",
+      "is_arn": false,
+      "is_compressed": false,
+      "is_tabular": true,
+      "is_url": true,
+      "is_urn": false,
+      "media_type": {
+        "charset": null,
+        "compressions": [],
+        "essence": "application/vnd.apache.arrow.file",
+        "mime": "application/vnd.apache.arrow.file"
+      },
+      "path": "/session_metrics.arrow",
+      "query": {},
+      "scheme": "mem",
+      "scheme_kind": "Memory",
+      "table_format": "arrow_ipc",
+      "uri": "mem://analytics/session_metrics.arrow"
+    }
+  ],
+  "mcpTools": [
+    {
+      "name": "yggdryl_sql",
+      "description": "Execute DuckDB 2.0 + Yggdryl Extension SQL (JOIN, CTE, WINDOW, PIVOT, QUALIFY, yggdryl_scan, yggdryl_iceberg, yggdryl_ls, yggdryl_glob, yggdryl_media_type, yggdryl_uuid_v7) over any URI or Iceberg v3 table with optional streaming export.",
+      "keyParameters": [
+        "query",
+        "bindings?",
+        "output_uri?",
+        "mode?",
+        "by?"
+      ]
+    },
+    {
+      "name": "yggdryl_data_read",
+      "description": "Stream rows from any tabular URI (.parquet, .arrow, .avro, .jsonl, .json, .csv, .tsv, .gz/.zst/.lz4, .zip#entry, folder, mem://, iceberg://) with 3-pass column resolution, SQL filter pushdown, and BySelector deduplication.",
+      "keyParameters": [
+        "uri",
+        "select?",
+        "where?",
+        "by?",
+        "order_by?",
+        "keep?",
+        "limit?"
+      ]
+    },
+    {
+      "name": "yggdryl_data_write",
+      "description": "Write JSON rows into any of Yggdryl's 9 table formats using append, overwrite, overwrite_range, append_by, merge_by, or error_if_exists with optimistic auto-create, auto-cast, and schema evolution.",
+      "keyParameters": [
+        "uri",
+        "rows",
+        "mode?",
+        "by?",
+        "order_by?",
+        "keep?",
+        "where?"
+      ]
+    },
+    {
+      "name": "yggdryl_data_convert",
+      "description": "Stream-convert or upsert any source table URI into any destination format, compression codec, .zip#entry, or Apache Iceberg v3 table using all 6 WriteModes.",
+      "keyParameters": [
+        "src_uri",
+        "dst_uri",
+        "mode?",
+        "by?",
+        "compression?"
+      ]
+    },
+    {
+      "name": "yggdryl_uri_inspect",
+      "description": "Parse and inspect any URI, URL, URN, AWS ARN, or local path: returns canonical locator, scheme, MediaType<MimeType, MimeType>, chained codecs, inferred Arrow Schema, and optional ls/glob listing.",
+      "keyParameters": [
+        "uri",
+        "ls?",
+        "recursive?",
+        "glob?"
+      ]
+    },
+    {
+      "name": "yggdryl_compress",
+      "description": "Compress, decompress, or inspect .zip archive entries across any Yggdryl URI using Gzip, Zstd, LZ4, Deflate, or magic-byte Auto detection.",
+      "keyParameters": [
+        "src_uri",
+        "dst_uri?",
+        "action",
+        "codec?",
+        "level?"
+      ]
+    },
+    {
+      "name": "yggdryl_iceberg",
+      "description": "Inspect and manage Apache Iceberg Format Version 3 (v3) tables: stats, schema, properties, partition specs (identity, bucket[N], truncate[W], hour, day, month, year), branches, tags, snapshots, compaction, expiration, and DeletionVector delete_where.",
+      "keyParameters": [
+        "uri",
+        "action",
+        "where?",
+        "branch?",
+        "tag?",
+        "partition_spec?"
+      ]
+    },
+    {
+      "name": "yggdryl_memory",
+      "description": "Inspect, remember (append), recall (semantic + hourly-pruned search), or compact Yggdryl's 34-column Apache Arrow + Iceberg v3 AI ArrowMemoryStore.",
+      "keyParameters": [
+        "action",
+        "content?",
+        "query?",
+        "tags?",
+        "limit?"
+      ]
+    },
+    {
+      "name": "yggdryl_agent",
+      "description": "List, inspect, route (@A2A MoeRouter), or prompt URI-addressed & RFC 9562 UUIDv7-identified Yggdryl Agents (resolvable by name, #, agent:// URI, or UUIDv7).",
+      "keyParameters": [
+        "action",
+        "agent?",
+        "prompt?",
+        "mode?"
+      ]
+    },
+    {
+      "name": "yggdryl_models",
+      "description": "Rank, plan, list, or inspect dense and sparse-MoE models on Yggdryl's 3-tier hardware topology (DeviceVram, HostRam, VolumeSsd) including negotiated power-of-two context, KV precision, and .gguf/.safetensors header inspection.",
+      "keyParameters": [
+        "action",
+        "model?",
+        "context?",
+        "limit?"
+      ]
+    },
+    {
+      "name": "yggdryl_engine",
+      "description": "Inspect and manage Yggdryl's single-authority MemoryLedger, 7-step transactional model admission, idle KV/expert cache flexing, configurable MemoryLimits, and active 3-tier device selection.",
+      "keyParameters": [
+        "action",
+        "goal?",
+        "vram_max?",
+        "ram_max?"
+      ]
+    },
+    {
+      "name": "yggdryl_system_status",
+      "description": "Probe live host CPU/RAM/GPU hardware profile, 3-tier DeviceTopology summary, AdaptiveComputeBudget, DuckDB 2.0 spill configuration, and DramPool statistics.",
+      "keyParameters": []
+    }
+  ]
+}

@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yggdryl — 3-Tier AI Inference, UUIDv7 Agents &amp; Universal Data Platform</title>
+  <meta name="description" content="Yggdryl: 3-Tier Local AI Model Explorer & Placement Engine, Crash-Proof MemoryLedger, UUIDv7 @A2A Agents, and Universal 9-Format Arrow/Parquet/DuckDB/Iceberg v3 Data Platform." />
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="stylesheet" href="./assets/app-workbench.css" />
+</head>
+<body>
+  <div id="ygg-app" class="ygg-app">
+    <!-- Persistent Left Sidebar Rail -->
+    <aside class="ygg-rail" aria-label="Yggdryl Navigation">
+      <div>
+        <div class="rail-top-toggle">
+          <button type="button" id="rail-collapse-btn" class="rail-collapse-btn" title="Collapse Sidebar" aria-label="Collapse Sidebar">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          </button>
+        </div>
+
+        <a class="rail-brand" href="./index.html">
+          <svg viewBox="0 0 64 64" fill="none">
+            <rect x="6" y="8" width="52" height="38" rx="8" stroke="#e2e8f0" stroke-width="4" fill="#0f172a"/>
+            <path d="M32 16V30M32 30L22 21M32 30L42 21M25 38H39" stroke="#38bdf8" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M22 54H42M32 46V54" stroke="#e2e8f0" stroke-width="4" stroke-linecap="round"/>
+          </svg>
+          <span class="rail-brand-text">Yggdryl</span>
+        </a>
+
+        <nav class="rail-nav">
+          <button type="button" class="rail-item active" data-view="models">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            <span class="rail-label">Models</span>
+          </button>
+
+          <button type="button" class="rail-item" data-view="connections">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
+            <span class="rail-label">Connections</span>
+          </button>
+
+          <button type="button" class="rail-item" data-view="chat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            <span class="rail-label">Chat</span>
+          </button>
+
+          <button type="button" class="rail-item" data-view="data">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            <span class="rail-label">Data &amp; SQL</span>
+          </button>
+
+          <button type="button" class="rail-item" data-view="engine">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/></svg>
+            <span class="rail-label">Engine &amp; Ledger</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="rail-footer">
+        <a class="rail-docs-link" href="./getting-started.html" title="Read Full 12-Chapter Yggdryl Documentation">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+          <span class="rail-label">Docs &nearr;</span>
+        </a>
+        <button type="button" id="rail-gear-btn" class="rail-gear-btn" title="Configure Simulated 3-Tier Machine Profile" aria-label="Hardware Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Scrollable Main Workspace -->
+    <main class="ygg-viewport">
+      <!-- ================================================================= -->
+      <!-- VIEW 1: MODELS (Default Active View)                              -->
+      <!-- ================================================================= -->
+      <section id="view-models" class="ygg-view active">
+        <div class="view-header-row">
+          <h1 class="view-title">Models</h1>
+          <div class="seg-toggle" role="tablist">
+            <button type="button" class="seg-btn" data-subtab="yours">Your models</button>
+            <button type="button" class="seg-btn active" data-subtab="explore"><span>🤗</span><span>Explore</span></button>
+          </div>
+        </div>
+
+        <div class="machine-strip">
+          <span class="machine-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+            <span>Your machine:</span>
+            <strong id="mach-name">16-inch MacBook Pro</strong>
+            <span id="mach-chip">Apple M4 Max</span>
+          </span>
+          <span class="machine-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="7" width="18" height="10" rx="2"/><line x1="7" y1="11" x2="7" y2="13"/><line x1="12" y1="11" x2="12" y2="13"/><line x1="17" y1="11" x2="17" y2="13"/></svg>
+            <strong id="mach-mem">64 GB</strong>
+            <span>memory</span>
+          </span>
+          <span class="machine-item">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="10" x2="21" y2="10"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="15" r="1"/></svg>
+            <strong id="mach-disk">378 GB</strong>
+            <span>free disk</span>
+          </span>
+          <button type="button" id="machine-switch-btn" class="machine-switch-btn">Switch machine &#9662;</button>
+          <span id="wasm-live-badge" class="wasm-live-badge loading">
+            <span class="wasm-dot-sm"></span>
+            <span id="wasm-live-text">Loading WASM...</span>
+          </span>
+        </div>
+
+        <!-- Explore Sub-Pane -->
+        <div id="models-explore-pane">
+          <div class="search-bar-row">
+            <div class="hf-search-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="hf-search-input" class="hf-search-input" type="search" placeholder="Search Hugging Face for any model, quant, or finetune — or paste a link" autocomplete="off" />
+            </div>
+
+            <div class="families-dropdown-wrap">
+              <button type="button" id="families-btn" class="families-btn">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span id="families-btn-label">Supported families</span>
+                <span>&#9662;</span>
+              </button>
+              <div id="families-popover" class="families-popover">
+                <button type="button" class="fam-option active" data-family="all"><span>All architectures</span><span>16+</span></button>
+                <button type="button" class="fam-option" data-family="qwen"><span>Qwen3 / Qwen3.5 (Dense &amp; MoE)</span><span>GGUF</span></button>
+                <button type="button" class="fam-option" data-family="deep"><span>DeepSeek V3 / R1</span><span>MoE</span></button>
+                <button type="button" class="fam-option" data-family="llama"><span>Llama 3.2 / 3.3 / 4</span><span>GGUF</span></button>
+                <button type="button" class="fam-option" data-family="mistral"><span>Mistral / Devstral</span><span>GGUF</span></button>
+                <button type="button" class="fam-option" data-family="gemma"><span>Gemma 3</span><span>GGUF</span></button>
+                <button type="button" class="fam-option" data-family="phi"><span>Phi-4 &amp; SmolLM2</span><span>Edge</span></button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Top 3 Yggdryl Picks -->
+          <div class="sec-heading-row">
+            <h2 class="sec-heading"><span class="star-cyan">&#9733;</span><span>Yggdryl Picks</span></h2>
+          </div>
+          <div id="picks-grid" class="picks-grid"></div>
+          <div id="pick-drawer" class="pick-drawer"></div>
+
+          <!-- Popular on Hugging Face -->
+          <div class="sec-heading-row" style="margin-top:26px">
+            <h2 class="sec-heading"><span>🤗</span><span>Popular on Hugging Face</span></h2>
+            <div class="filter-pills">
+              <button type="button" class="filter-pill active" data-tag-filter="popular">Popular</button>
+              <button type="button" class="filter-pill" data-tag-filter="moe">Sparse MoE</button>
+              <button type="button" class="filter-pill" data-tag-filter="reasoning">Reasoning</button>
+              <button type="button" class="filter-pill" data-tag-filter="finetunes">Finetunes</button>
+              <button type="button" id="sort-models-btn" class="sort-icon-btn" title="Cycle Sort Order">&#8645; Rank</button>
+            </div>
+          </div>
+          <div id="hf-models-list" class="hf-list"></div>
+        </div>
+
+        <!-- Your Models Sub-Pane -->
+        <div id="models-yours-pane" style="display:none">
+          <div class="app-panel" style="margin-bottom:18px">
+            <h3>Zero-Copy Local .gguf / .safetensors Header Inspector (Rust WASM)</h3>
+            <p>Select any local <code>.gguf</code> or <code>.safetensors</code> file — Yggdryl parses only the leading 2 MiB header slice in your browser without uploading a single byte.</p>
+            <input id="header-file-input" class="app-input" type="file" accept=".gguf,.safetensors" />
+            <pre id="header-inspect-out" class="app-pre">Waiting for local .gguf or .safetensors file...</pre>
+          </div>
+          <h2 class="sec-heading" style="margin-bottom:12px">Recommended Local Runtime Targets</h2>
+          <div id="yours-models-list"></div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- VIEW 2: CONNECTIONS & MCP                                         -->
+      <!-- ================================================================= -->
+      <section id="view-connections" class="ygg-view">
+        <div class="view-header-row">
+          <h1 class="view-title">Connections</h1>
+          <a class="ygg-btn" href="./api-openai-mcp.html">OpenAI /v1 &amp; MCP Docs &nearr;</a>
+        </div>
+        <p style="color:var(--app-muted);margin:0 0 18px">
+          Connect your local coding harnesses to Yggdryl's OpenAI-compatible <code>http://127.0.0.1:41117/v1</code> and 12-tool Model Context Protocol <code>/mcp</code> server in one command.
+        </p>
+        <div class="panel-grid">
+          <div class="app-panel">
+        <h3>Claude Code</h3>
+        <p>Anthropic terminal coding agent via local /v1 &amp; /mcp</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect claude-code</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect claude-code">Copy</button>
+        </div>
+      </div>
+<div class="app-panel">
+        <h3>Cursor</h3>
+        <p>AI code editor connected to Yggdryl OpenAI /v1 + MCP tools</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect cursor</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect cursor">Copy</button>
+        </div>
+      </div>
+<div class="app-panel">
+        <h3>OpenCode</h3>
+        <p>Terminal coding harness with zero-config local model sync</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect opencode</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect opencode">Copy</button>
+        </div>
+      </div>
+<div class="app-panel">
+        <h3>Codex CLI</h3>
+        <p>OpenAI Codex terminal agent routed to local Yggdryl /v1</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect codex</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect codex">Copy</button>
+        </div>
+      </div>
+<div class="app-panel">
+        <h3>Cline</h3>
+        <p>VS Code autonomous coding agent with Yggdryl MCP lakehouse tools</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect cline</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect cline">Copy</button>
+        </div>
+      </div>
+<div class="app-panel">
+        <h3>Continue</h3>
+        <p>IDE autocomplete &amp; chat backed by Yggdryl 3-Tier Engine</p>
+        <div class="cli-strip">
+          <code>yggdryl connections connect continue</code>
+          <button type="button" class="ygg-btn" data-copy-text="yggdryl connections connect continue">Copy</button>
+        </div>
+      </div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- VIEW 3: CHAT & @A2A UUIDv7 AGENTS                                 -->
+      <!-- ================================================================= -->
+      <section id="view-chat" class="ygg-view">
+        <div class="view-header-row">
+          <h1 class="view-title">Chat &amp; @A2A Agents</h1>
+          <a class="ygg-btn" href="./agents-and-a2a.html">UUIDv7 Agent Docs &nearr;</a>
+        </div>
+        <p style="color:var(--app-muted);margin:0 0 16px">
+          Preview recursive <code>@A2A</code> <code>MoeRouter</code> specialist delegation in-browser, or connect to a running local <code>yggdryl serve</code> daemon for live streaming inference.
+        </p>
+        <div class="panel-grid">
+          <div class="app-panel">
+            <h3>Prompt &amp; Specialist Router</h3>
+            <label class="app-label" for="chat-endpoint-input">Optional Local Daemon URL (<code>yggdryl serve</code>)</label>
+            <input id="chat-endpoint-input" class="app-input" type="text" placeholder="http://127.0.0.1:41117 (leave empty for browser @A2A router preview)" />
+            <label class="app-label" for="chat-prompt-input">Message</label>
+            <textarea id="chat-prompt-input" class="app-textarea" placeholder="Design an Apache Iceberg v3 merge-by pipeline with roaring deletion vectors..."></textarea>
+            <div style="margin-top:10px;display:flex;gap:8px">
+              <button type="button" id="chat-send-btn" class="ygg-btn ygg-btn-primary">Route &amp; Send</button>
+            </div>
+          </div>
+          <div class="app-panel">
+            <h3>@A2A Session Transcript</h3>
+            <pre id="chat-log" class="app-pre">Ready. Type a prompt to test @A2A specialist routing &amp; RFC 9562 UUIDv7 frame generation.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- VIEW 4: UNIVERSAL DATA I/O, DUCKDB SQL & APACHE ICEBERG v3        -->
+      <!-- ================================================================= -->
+      <section id="view-data" class="ygg-view">
+        <div class="view-header-row">
+          <h1 class="view-title">Universal Data I/O &amp; SQL</h1>
+          <div style="display:flex;gap:8px">
+            <a class="ygg-btn" href="./universal-data-io.html">6 WriteModes Guide &nearr;</a>
+            <a class="ygg-btn" href="./playground.html">Full 5-Lab WASM Bench &nearr;</a>
+          </div>
+        </div>
+        <p style="color:var(--app-muted);margin:0 0 16px">
+          Execute real Apache Arrow 60 / Parquet / Avro / Gzip-JSONL writes (<code>overwrite</code>, <code>merge_by</code>, <code>append_by</code>, <code>overwrite_range</code>, <code>error_if_exists</code>), vectorized SQL, and <code>mem://</code> Apache Iceberg v3 live in your browser via <code>yggdryl_wasm.wasm.gz</code>.
+        </p>
+        <div class="panel-grid">
+          <div class="app-panel">
+            <h3>9-Format Table I/O &amp; BySelector (In-Browser WASM)</h3>
+            <label class="app-label" for="app-io-file">Virtual File Name</label>
+            <input id="app-io-file" class="app-input" type="text" value="events.parquet" />
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+              <div>
+                <label class="app-label" for="app-io-mode">WriteMode</label>
+                <select id="app-io-mode" class="app-select">
+                  <option value="overwrite">overwrite</option>
+                  <option value="merge_by" selected>merge_by (upsert)</option>
+                  <option value="append_by">append_by</option>
+                  <option value="overwrite_range">overwrite_range</option>
+                  <option value="append">append</option>
+                  <option value="error_if_exists">error_if_exists</option>
+                </select>
+              </div>
+              <div>
+                <label class="app-label" for="app-io-by">--by Key Columns</label>
+                <input id="app-io-by" class="app-input" type="text" value="id" />
+              </div>
+            </div>
+            <label class="app-label" for="app-io-rows">JSON Rows</label>
+            <textarea id="app-io-rows" class="app-textarea">[{"id":1,"region":"eu","v":120},{"id":2,"region":"us","v":45}]</textarea>
+            <div style="margin-top:10px;display:flex;flex-wrap:wrap;gap:8px">
+              <button type="button" id="app-io-demo-btn" class="ygg-btn ygg-btn-primary">Run MergeBy Demo</button>
+              <button type="button" id="app-io-write-btn" class="ygg-btn">Write &amp; Read</button>
+              <button type="button" id="app-io-dl-btn" class="ygg-btn">Download Binary</button>
+            </div>
+            <pre id="app-io-out" class="app-pre">Click "Run MergeBy Demo" to execute Parquet Overwrite -> Partial MergeBy -> AppendBy in Rust WASM.</pre>
+          </div>
+
+          <div class="app-panel">
+            <h3>Vectorized SQL &amp; Apache Iceberg v3 (<code>mem://</code>)</h3>
+            <label class="app-label" for="app-sql-query">SQL Query</label>
+            <input id="app-sql-query" class="app-input" type="text" value="SELECT region, SUM(v) AS total FROM t WHERE v >= 15 GROUP BY region ORDER BY total DESC" />
+            <label class="app-label" for="app-sql-rows">Dataset Rows (Committed to Iceberg v3 + DeletionVector <code>v &lt; 15</code>)</label>
+            <textarea id="app-sql-rows" class="app-textarea">[{"id":1,"region":"EU","v":25},{"id":2,"region":"EU","v":55},{"id":3,"region":"US","v":10},{"id":4,"region":"APAC","v":70}]</textarea>
+            <div style="margin-top:10px">
+              <button type="button" id="app-sql-ice-btn" class="ygg-btn ygg-btn-primary">Execute SQL &amp; Iceberg v3 DeletionVector</button>
+            </div>
+            <pre id="app-sql-out" class="app-pre">Click "Execute SQL &amp; Iceberg v3 DeletionVector" to run live in WebAssembly.</pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- ================================================================= -->
+      <!-- VIEW 5: 3-TIER ENGINE & CRASH-PROOF MEMORYLEDGER                  -->
+      <!-- ================================================================= -->
+      <section id="view-engine" class="ygg-view">
+        <div class="view-header-row">
+          <h1 class="view-title">Engine &amp; MemoryLedger</h1>
+          <div style="display:flex;gap:8px">
+            <a class="ygg-btn" href="./engine-and-memory-ledger.html">MemoryLedger Architecture &nearr;</a>
+            <a class="ygg-btn" href="./cli-reference.html">All 29 CLI Commands &nearr;</a>
+          </div>
+        </div>
+        <p style="color:var(--app-muted);margin:0 0 16px">
+          Single-authority <code>Committed</code> vs <code>Reclaimable Cache</code> reservation accounting across <code>DeviceVram</code>, <code>HostRam</code>, and <code>VolumeSsd</code>.
+        </p>
+        <div id="engine-tier-cards" class="panel-grid" style="margin-bottom:16px"></div>
+        <div class="app-panel">
+          <h3>7-Step Transactional Model Admission Simulator</h3>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px">
+            <input id="engine-model-id" class="app-input" style="max-width:260px" type="text" value="qwen3-8b-q4" />
+            <button type="button" id="engine-admit-btn" class="ygg-btn ygg-btn-primary">Admit Model into Ledger</button>
+            <button type="button" id="engine-flex-btn" class="ygg-btn">Flex / Reclaim Idle Cache</button>
+          </div>
+          <pre id="engine-ledger-out" class="app-pre">Loading MemoryLedger state from yggdryl_wasm.wasm.gz...</pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Hardware Profile Modal -->
+  <div id="hw-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Configure Machine Profile">
+    <div class="modal-card">
+      <h2>3-Tier Machine Profile</h2>
+      <p style="color:var(--app-muted);font-size:13px;margin:0 0 14px">
+        Select a hardware topology to recompute all model throughput estimates, residency bars, and context negotiations live via <code>@yggdryl/wasm</code>:
+      </p>
+      <label class="app-label" for="modal-preset-select">Hardware Preset</label>
+      <select id="modal-preset-select" class="app-select"></select>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:18px">
+        <button type="button" id="hw-modal-close" class="ygg-btn">Cancel</button>
+        <button type="button" id="modal-apply-btn" class="ygg-btn ygg-btn-primary">Apply &amp; Recompute</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./assets/app-workbench.js"></script>
+</body>
+</html>

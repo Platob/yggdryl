@@ -1,0 +1,42 @@
+{
+  "name": "@yggdryl/site",
+  "version": "0.1.0",
+  "description": "Yggdryl Interactive Web Workbench & Documentation Site — 3-Tier Inference, MemoryLedger, UUIDv7 Agents, Universal 9-Format Data I/O Lab, DuckDB SQL & Iceberg v3",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && node ./scripts/write-static.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@yggdryl/wasm": "0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.7"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Platob/yggdryl.git",
+    "directory": "node/site"
+  }
+}

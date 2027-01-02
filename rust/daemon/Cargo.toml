@@ -1,0 +1,36 @@
+[package]
+name = "yggdryl-daemon"
+version.workspace = true
+edition.workspace = true
+description = "Headless HTTP/1.1, SSE, OpenAI-compatible, MCP, and JSON-RPC service daemon for Yggdryl"
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "yggdryl_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "yggdryl-daemon"
+path = "src/main.rs"
+
+[dependencies]
+yggdryl = { path = "../core" }
+arrow-array = "60"
+arrow-cast = "60"
+arrow-schema = "60"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+candle-core = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

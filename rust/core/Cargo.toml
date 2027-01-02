@@ -1,0 +1,63 @@
+[package]
+name = "yggdryl"
+version.workspace = true
+edition.workspace = true
+description = "Core autonomous hardware-adaptive AI framework with local/cloud LLM orchestration, Arrow/Iceberg v3/Parquet/CSV/TSV/JSON/Avro tables, SQL/Eval expressions, URI/URL/URN/ARN identifiers, and HuggingFace & AWS providers"
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+
+[lib]
+name = "yggdryl"
+path = "src/lib.rs"
+
+[dependencies]
+# Portable async trait, futures, serialization, time, crypto, compression & Apache Arrow 60
+async-trait = "0.1"
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+thiserror = "2"
+tracing = "0.1"
+sha2 = "0.10"
+hmac = "0.12"
+hex = "0.4"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+lz4_flex = "0.14"
+bytes = "1"
+arrow-array = "60"
+arrow-buffer = "60"
+arrow-cast = "60"
+arrow-csv = "60"
+arrow-json = "60"
+arrow-ord = "60"
+arrow-schema = "60"
+arrow-select = "60"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { version = "1", features = ["full"] }
+sysinfo = "0.33"
+dirs = "6"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+zstd = "0.14"
+zip = { version = "7.4", default-features = false, features = ["deflate-flate2-zlib-rs", "zstd"] }
+rayon = "1.10"
+memmap2 = "0.9"
+arrow-ipc = { version = "60", features = ["lz4", "zstd"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs", "zstd"] }
+duckdb = { version = "1.20001.0", features = ["vtab-full", "vscalar", "vscalar-arrow"] }
+candle-core = "0.9"
+candle-transformers = "0.9"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+tokio = { version = "1", default-features = false, features = ["sync", "macros", "rt", "time", "io-util"] }
+zip = { version = "7.4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+arrow-ipc = { version = "60", features = ["lz4"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

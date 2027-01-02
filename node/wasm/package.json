@@ -1,0 +1,48 @@
+{
+  "name": "@yggdryl/wasm",
+  "version": "0.1.0",
+  "description": "Optimized Rust WebAssembly library compiled directly from Yggdryl Rust core (Arrow 60, Parquet, Iceberg v3, SQL expressions, Table I/O modes, 3-Tier Topology & Placement, Model Registry, Compression, URI/URL/URN/ARN)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "import": "./dist/browser.js",
+      "default": "./dist/browser.js"
+    },
+    "./wasm": "./wasm/yggdryl_wasm.wasm"
+  },
+  "files": [
+    "dist",
+    "wasm",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "sync-wasm": "node ./scripts/sync-wasm.mjs",
+    "build:wasm": "node ./scripts/sync-wasm.mjs --build",
+    "build": "node ./scripts/sync-wasm.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.7"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Platob/yggdryl.git",
+    "directory": "node/wasm"
+  }
+}

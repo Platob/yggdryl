@@ -1,30 +1,36 @@
-# Yggdryl Rust Implementation Guidelines
+# Yggdryl Architecture & Implementation Guidelines
 
-This document defines the core development philosophy, workspace layout, domain-owned `Base*` trait hierarchy, shared `Scheme` redirector, symmetric adaptive `BaseURI`/`URI`, `BaseURL`/`URL`, and `BaseURN`/`URN` resource I/O (Disk `Lri`/`Lrl`/`Lrn`, Memory `Mri`/`Mrl`/`Mrn`, HTTP `HttpUri`, AWS `Ari`/`Arn`/`Arl`), live auto-adaptive `Engine`, and testing standards for **Yggdryl**.
+This document defines the core development philosophy, per-crate Rust workspace + Node CLI organization, domain-owned `Base*` trait hierarchy, 3-tier large-model inference (`DeviceTopology`, `TieredPlacementPlanner`, `MemoryLedger`, `TieredExpertBank`, `PromptLookupDrafter`, `EngineSupervisor`), 64-bit nanosecond timestamps, optimistic error-driven `BaseURI`/`URI` & `BaseTable`/`Table` storage I/O (`Append`, `Overwrite`, `OverwriteRange`, `AppendBy`, `MergeBy`, `ErrorIfExists` + `BySelector`), centralized TTL-cached `AwsContext`, pushed-down `BaseExpression`/`Expression` & DuckDB 2.0 SQL engine, and testing standards for **Yggdryl**.
 
 ---
 
-## 1. Core Development Principles (Simplicity, Reuse & Enhancement First)
+## 1. Core Development Principles
 
 Every contribution to **Yggdryl** must follow these foundational rules:
 
-1. **Keep It Simple & Direct**:
-   - Prefer crisp, clear names (`BaseEngine` + `Engine`, `BaseLlm` + `Llm`, `BaseAgent` + `Agent`, `BaseURI` + `URI`, `BaseURL` + `URL`, `BaseURN` + `URN`, `Scheme`) over verbose, over-engineered wrappers.
-   - Avoid artificial dumping-ground modules (e.g., no standalone `traits/` folder detached from its domain). Every domain owns its `Base*` trait, enums, and concrete implementations cohesively.
-2. **Reuse & Enhance Shared Core Implementations First**:
-   - Before writing any new utility, parser, signer, cache, or storage helper, **check existing core abstractions and enhance them in place** rather than creating isolated one-off implementations.
-   - Examples:
-     - All disk paths, RAM keys, HTTP/WS URLs, HuggingFace locators, URNs, and AWS ARNs/ARLs MUST go through `uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN, Lri, Lrl, Lrn, Mri, Mrl, Mrn, HttpUri, RfcUrn}` and `aws::{Ari, Arn, Arl}` — never hand-concatenate URLs or write ad-hoc path normalization in feature modules.
-     - All multi-alias scheme dispatch (`file`/`local`/`fs`, `mem`/`ram`/`memory`, `s3`/`s3a`/`s3n`, `hf`/`huggingface`) MUST reuse `uri::Scheme`.
-     - All disk caching MUST reuse `cache::{BaseCache, DiskCache}` keyed directly by `CacheKey = URI`.
-     - All AWS request signing MUST reuse `aws::AwsSigV4::sign_uri(&dyn BaseURI)`.
-   - Push reusable capabilities downward into the core `yggdryl` library crate so `yggdryl-cli` and all external consumers leverage a single shared source of truth.
-3. **Cross-Platform Transparency**:
-   - Local Disk URIs (`Lrl`, `Lrn`, `Lri`) MUST normalize Windows drive paths (`C:\...`), UNC paths (`\\server\share\...`), `file://localhost/...`, `local://`, `fs://`, percent-encoded URLs (`%20`, `%3A`, UTF-8), dot-segments (`.`/`..`), and POSIX paths (`/var/...`) into the **same canonical values** across Windows, Linux, and macOS.
-4. **Live Auto-Adaptive Execution**:
-   - Never hard-segregate local vs remote cloud execution into rigid static modes when dynamic live adaptation is possible. `Engine` maintains a live pool of `BaseEngine` backends and continuously scores, swaps, caches, and recovers per request.
-5. **Clean Modularity Only Where Cohesive**:
-   - Group external ecosystems into dedicated modules (`hf/`, `aws/`) and split into submodules only when files grow large or separate distinct responsibilities.
+1. **Per-Crate `src/` and `tests/` Organization + Dedicated `/node` Workspace Separation (Mandatory Workspace Rule)**:
+   - `rust/Cargo.toml` is a **pure Cargo workspace root** (`members = ["core", "daemon", "wasm", ...]`) and MUST NOT contain top-level `rust/src/` or `rust/tests/` directories.
+   - Every Rust crate in the workspace resides in its own subdirectory (`rust/<crate>/`) with its own `Cargo.toml`, `src/`, and `tests/` folders (`rust/core/{src,tests}`, `rust/wasm/{src,tests}`, `rust/daemon/{src,tests}`).
+   - Every domain module added to `rust/<crate>/src/<domain>` MUST have a corresponding isolated integration test suite in `rust/<crate>/tests/<domain>_tests.rs`.
+   - All Node.js packages are isolated inside the dedicated top-level `node/` workspace (`node/package.json` with `workspaces = ["wasm", "site", "cli"]`):
+     - `node/wasm/` (`@yggdryl/wasm`): optimized Rust WebAssembly library compiled directly from `rust/wasm` + `rust/core` (`wasm32-wasip1`) with zero-copy binary Arrow/Parquet/CSV/TSV/JSON/JSONL/Avro/Iceberg/Compression/Topology/Placement/URI interop.
+     - `node/site/` (`@yggdryl/site`): self-contained 7-section interactive Web Workbench UI & hybrid `@yggdryl/wasm` + `yggdryl-daemon` HTTP/SSE/OpenAI/MCP API server (`yggdryl site` and `GET /` on `yggdryl serve`).
+     - `node/cli/` (`yggdryl`): built Node.js CLI & 6-section interactive TUI package importing `@yggdryl/wasm` and `@yggdryl/site` directly in-process and seamlessly interoperating with `yggdryl-daemon` over HTTP/SSE, OpenAI `/v1`, MCP `/mcp`, and JSON-RPC.
+2. **Domain-Owned `Base*` Traits & Unified Enums**:
+   - Prefer crisp, cohesive domain names (`BaseURI` + `URI`, `BaseURL` + `URL`, `BaseURN` + `URN`, `BaseAwsCredentialProvider` + `AwsContext`, `BaseExpression` + `Expression`, `BaseTable` + `Table`, `BaseIcebergCatalog`, `BaseHardwareProbe` + `BasePlacementPlanner` + `TieredPlacementPlanner`, `BaseSpeculativeDrafter` + `PromptLookupDrafter`, `BaseEngine` + `Engine`, `BaseLlm` + `Llm`, `BaseAgent` + `Agent`, `BaseMcpServer` + `YggdrylMcpServer`).
+   - Avoid detached dumping-ground `traits/` modules or side namespaces — every capability belongs directly to its canonical Yggdryl domain.
+3. **Reuse & Enhance Centralized Core Abstractions First**:
+   - Route all locators, `parents()` iterators, streamed `ls(recursive)`, `glob(pattern)`, and byte/mmap streams through `uri::{Scheme, BaseURI, URI, BaseURL, URL, BaseURN, URN}` and `aws::{Ari, Arn, Arl}`.
+   - Route all AWS configuration, SigV4 signing, and credential resolution through the centralized, nanosecond-TTL-cached `aws::{AwsConfig, AwsContext, AwsCredentialManager, global_aws_context}` across S3, Bedrock, SageMaker, Glue, and Iceberg REST catalogs.
+   - Route all string SQL/eval parsing, constant folding, zone-map pruning (`PruningVerdict`), Arrow `Schema`/`Field` metadata serialization, and streaming relational execution through `expr::{BaseExpression, Expression}` and `duckdb_ext::YggdrylDuckDb`.
+   - Route structured file & folder datasets through `table::{BaseTable, Table}` across all 9 backends (`ArrowIpc`, `Iceberg`, `Dram`, `Parquet`, `Json`, `JsonLines`, `Csv`, `Tsv`, `Avro`) and all 6 generic write modes (`Append`, `Overwrite`, `OverwriteRange`, `AppendBy`, `MergeBy`, `ErrorIfExists`) with `BySelector`.
+4. **Optimistic Error-Driven I/O (Minimize `exists()` & Metadata Round-Trips)**:
+   - Prefer attempting reads/writes directly and handling `NotFound` errors to auto-create missing parent folders or tables rather than issuing preflight `exists()` or `HEAD`/stat calls.
+   - Performing `ls(recursive)` on a single file yields a 1-element stream `[self]` if and only if the file exists (and an empty stream if missing).
+5. **64-bit UTC Nanosecond Timestamps Project-Wide**:
+   - Use signed 64-bit UTC nanosecond timestamps (`i64`, `TimeUnit::Nanosecond`, `monotonic_now_ns()`, Iceberg v3 `timestamptz_ns`, `_ns` column suffixes) consistently across tables, Iceberg v3, expressions, memory records, topology samples, ledger entries, `@A2A` wire frames, and TTL caches.
+6. **Cross-Platform & Windows Mmap Safety**:
+   - Always `drop(mapped)` (`MappedBytes`) or call `close_mmap()` immediately after decoding Arrow/GGUF batches and before any atomic rename, overwrite, or delete so Windows never holds active OS memory-map locks.
 
 ---
 
@@ -32,66 +38,63 @@ Every contribution to **Yggdryl** must follow these foundational rules:
 
 ```text
 /
-├── .github/workflows/release.yml  # Automatic version-checked cross-platform CLI releases
+├── .agents/rules/crate-organization.md
+├── .github/workflows/
+│   ├── pages.yml                  # Verifies /docs GitHub Pages build via Rust WASM + /node
+│   └── release.yml                # Cross-platform Rust WASM + Node CLI + yggdryl-daemon release pipeline
+├── AGENTS.md                      # Mandatory workspace & architecture rules
 ├── IMPLEMENTATION_GUIDELINES.md
 ├── README.md
+├── docs/                          # GitHub Pages Documentation & Client-Side Browser WASM Portal (main:/docs)
+│   ├── README.md                  # Markdown documentation index
+│   ├── content/                   # 12 canonical Markdown guides (01-getting-started .. 12-api-openai-mcp)
+│   ├── assets/                    # Styles, search index, @yggdryl/wasm/browser & 3.8 MiB yggdryl_wasm.wasm.gz
+│   └── *.html                     # Static documentation pages + playground.html + 404.html + sitemap.xml
+├── node/                          # Dedicated Node.js workspace (`workspaces = ["wasm", "site", "cli"]`)
+│   ├── package.json
+│   ├── wasm/                      # `@yggdryl/wasm` — Optimized Rust WebAssembly built library for Node.js
+│   │   ├── package.json
+│   │   ├── scripts/sync-wasm.mjs  # Builds & stages `yggdryl_wasm.wasm` from `rust/wasm`
+│   │   ├── wasm/                  # Staged release `yggdryl_wasm.wasm` binary
+│   │   ├── src/                   # Zero-warning WASI preview1 shim, host hardware sync, zero-copy Node FS <-> WASM interop
+│   │   └── tests/                 # Automated Vitest WebAssembly interop suite
+│   ├── site/                      # `@yggdryl/site` — Interactive 7-Section Web Workbench & Hybrid WASM/Daemon Server
+│   │   ├── package.json
+│   │   ├── scripts/               # Static asset generator (`dist/public/{index.html,styles.css,app.js,favicon.svg}`)
+│   │   ├── src/                   # Embedded asset store + Node HTTP/SSE/RPC/OpenAI/MCP workbench server
+│   │   └── tests/                 # Live HTTP & 7-section Web Workbench Vitest integration suite
+│   └── cli/                       # `yggdryl` — Built Node.js CLI & Multi-Section Interactive TUI package
+│       ├── package.json           # Executable `"bin": { "yggdryl": "./dist/index.js" }` + `@yggdryl/wasm` + `@yggdryl/site`
+│       ├── tsconfig.json
+│       ├── src/
+│       │   ├── index.ts           # Executable `yggdryl` entrypoint
+│       │   ├── program.ts         # Modular Commander registrar with lazy runtime boundaries
+│       │   ├── server/            # Hybrid `@yggdryl/wasm` in-process interop + `yggdryl-daemon` HTTP/SSE/RPC client
+│       │   ├── commands/          # `status`, `serve`, `site`, `hardware`, `devices`, `memory`, `models`, `engine`, `agents`, `chat`/`ask`, `data`, `sql`, `iceberg`, `uri`, `ai-memory`, `dram`, `connections`, `hf`, `aws`, `mcp`, `config`, `doctor`, `docs`, `completion`
+│       │   ├── lib/               # Terminal tables, residency/ledger bars, byte/context parsers, `--json` envelopes
+│       │   └── tui/               # 6-section interactive Node TUI workbench
+│       └── tests/                 # Automated Vitest CLI, TUI, edge-case & live WASM/daemon E2E test suites
 └── rust/
-    ├── Cargo.toml                 # Workspace root + core `yggdryl` library crate
-    ├── src/
-    │   ├── lib.rs                 # Public API facade, `Runtime`, and `prelude`
-    │   ├── error.rs               # Unified `Error` enum & `Result<T>`
-    │   ├── config.rs              # `Config`, `CacheConfig`, `SchedulerConfig`, `OptimizationGoal`
-    │   ├── uri/                   # Shared `Scheme` + `BaseURI`/`URI`, `BaseURL`/`URL`, `BaseURN`/`URN`
-    │   │   ├── mod.rs             # `BaseURI` (getters/setters/with_*/path ops/hashing/create/delete/mmap/streaming/interop), `URI`, `RawUri`, `Authority`
-    │   │   ├── ops.rs             # Generic path ops, trailing-slash & dedup normalization, filename/ext ops, URI merge/resolve, SHA-256/FNV-1a hashing
-    │   │   ├── scheme.rs          # `Scheme` multi-alias registry & central URI/URL/URN redirector
-    │   │   ├── stream.rs          # `ByteStream`, `StreamBatchConfig`, zero-copy `MappedBytes` (`mmap`/RAM/`Bytes`)
-    │   │   ├── local.rs           # Dedicated Disk `Lri`, `Lrl`, `Lrn` (`file://`, `local://`, `fs://`, OS paths)
-    │   │   ├── mem.rs             # Dedicated RAM `Mri`, `Mrl`, `Mrn`, `RamStore` (`mem://`, `ram://`, `memory://`, `mrn:`)
-    │   │   ├── http.rs            # Full `HttpUri` (`http://`, `https://`, `ws://`, `wss://`, `hf://`, `huggingface://`)
-    │   │   ├── url.rs             # `BaseURL`, `URL` (`Lrl | Mrl | Arl | Http`)
-    │   │   └── urn.rs             # `BaseURN`, `URN` (`Lrn | Mrn | Arn | Rfc`), `RfcUrn`
-    │   ├── memory/                # Scalable tiered DRAM + Apache Arrow IPC AI memory
-    │   │   ├── mod.rs             # `.cache/yggdryl/{ai,dram,agents}`, `ContextCategory`, `classify_context`, embeddings
-    │   │   ├── dram.rs            # `DramPool` (GPU/RAM/CPU/Disk auto-spilling, mmap, dedicated GC)
-    │   │   └── arrow_store.rs     # `ArrowMemoryStore` (URI-backed Arrow IPC caching, copy_to_uri, similarity recall, async auto-compaction)
-    │   ├── aws/                   # Dedicated AWS provider module
-    │   │   ├── mod.rs
-    │   │   ├── uri.rs             # `Ari`, `Arn`, `Arl` (AWS identifiers + SigV4 streaming byte I/O)
-    │   │   ├── config.rs          # `AwsConfig`, `AwsBackend`
-    │   │   ├── sigv4.rs           # `AwsSigV4` pure-Rust signer (`sign_uri(&dyn BaseURI)`)
-    │   │   ├── source.rs          # `AwsSource` (S3 cached artifacts + Bedrock/SageMaker)
-    │   │   └── engine.rs          # `AwsEngine` (Bedrock Converse + SageMaker Runtime)
-    │   ├── hf/                    # Dedicated HuggingFace provider module
-    │   │   ├── mod.rs
-    │   │   ├── config.rs          # `HfConfig`
-    │   │   └── source.rs          # `HfSource`
-    │   ├── hardware/              # `BaseHardwareProbe`, `SystemProbe`, `StaticProbe`, live `Scheduler`
-    │   ├── cache/                 # `BaseCache`, `CacheKey = URI`, `DiskCache`, `ResponseCache`
-    │   ├── source/                # `BaseSource`, `SourceKind`, `SourceRouter`
-    │   ├── model/                 # Pure binary source `BaseModel`, `ModelSpec`, `ModelLocation`, `Model` (raw or rewritten), `ModelPresets`, `ModelRegistry`
-    │   ├── llm/                   # `BaseLlm`, chat/generation types, `format_prompt`, `Llm`, `SessionStats` & `ModelPricing` (`stats.rs`)
-    │   ├── engine/                # `BaseEngine`, `LocalEngine` (Candle), `AwsEngine`, live adaptive `Engine`
-    │   └── agent/                 # Unified URI-addressed recursive `Agent` middleware (`agent.rs`, `manager.rs`, `critic.rs`, `protocol.rs`, `moe.rs`, `self_improve.rs`, `tools.rs`)
-    ├── tests/                     # Isolated core tests per domain + unified agent tests + live light-model E2E test
-    └── cli/                       # Isolated CLI crate (`yggdryl-cli` -> `yggdryl` binary)
+    ├── Cargo.toml                 # Pure Cargo workspace manifest (`members = ["core", "daemon", "wasm"]`)
+    ├── core/                      # Dual-target (`native` + `wasm32-wasip1`) core `yggdryl` library crate
+    │   ├── Cargo.toml
+    │   ├── src/                   # `error`, `config`, `aws`, `uri`, `media`, `compression`, `expr`, `duckdb_ext`, `table`, `iceberg`, `memory`, `hardware`, `hf`, `cache`, `source`, `model`, `llm`, `engine`, `agent`, `mcp`
+    │   └── tests/                 # Isolated per-domain core integration tests (`<domain>_tests.rs`)
+    ├── wasm/                      # Rust WebAssembly `cdylib` + `rlib` crate (`yggdryl-wasm`) wrapping `yggdryl` core
+    │   ├── Cargo.toml
+    │   ├── src/lib.rs             # Zero-copy linear-memory binary table/compression/header FFI & RPC dispatcher
+    │   └── tests/wasm_tests.rs    # Isolated WebAssembly ABI & core interop tests
+    └── daemon/                    # Headless Rust control-plane, OpenAI `/v1`, MCP `/mcp`, Web Site `GET /`, and JSON-RPC daemon (`yggdryl-daemon`)
         ├── Cargo.toml
+        ├── build.rs               # Stages `duckdb.dll` alongside `yggdryl-daemon.exe` on Windows
         ├── src/
-        │   ├── lib.rs
-        │   ├── cli.rs
-        │   ├── commands.rs
-        │   ├── helper.rs          # Interactive Tab completion, inline ghost hints, highlighting & multi-line validation
-        │   ├── style.rs           # Zero-dependency ANSI `Theme`, progress bars & TTY `Spinner`
-        │   ├── shell.rs           # Unified Agent-first shell (`/agents`, `/agent`, `/auto`, `/stats`, `/reflections`, `/consolidate`, `/benchmark`)
-        │   └── main.rs
-        └── tests/
-            └── shell_tests.rs
+        └── tests/daemon_tests.rs
 ```
 
 ---
 
 ## 3. Testing & Release Standards
 
-- **Isolated Domain Tests**: Every domain in `/rust/src/` has an isolated integration test file in `/rust/tests/` (and `/rust/cli/tests/` for the CLI).
-- **Live Light-Model Verification**: `tests/light_model_e2e_tests.rs` runs a real lightweight HuggingFace GGUF model (`smollm2-135m-q4`) end-to-end through `HfSource -> DiskCache -> LocalEngine -> Engine -> Llm -> Agent`.
-- **Automated Releases**: Bumping `version` in `rust/Cargo.toml` on `main` automatically triggers `.github/workflows/release.yml` to build and publish `yggdryl` CLI binaries for macOS, Linux, and Windows.
+- **Per-Crate Isolated Domain Tests**: Every domain in `rust/core/src/` has an isolated integration test file in `rust/core/tests/`, WebAssembly C-ABI & binary table/model/URI interop are tested in `rust/wasm/tests/wasm_tests.rs`, and HTTP/OpenAI/MCP/RPC control-plane endpoints are tested in `rust/daemon/tests/daemon_tests.rs`.
+- **Node WASM, Site, CLI & TUI Verification**: Inside `node/`, `npm run build`, `npm run typecheck`, `npm test` (Vitest across `@yggdryl/wasm`, `@yggdryl/site`, and `yggdryl` CLI), and `npm run pack:cli` verify both zero-daemon Rust WebAssembly execution, the 7-section Web Workbench site, and live `yggdryl-daemon` E2E interoperability.
+- **Automated Releases**: Bumping `version` in `rust/Cargo.toml` on `main` triggers `.github/workflows/release.yml` to build `yggdryl_wasm.wasm`, `yggdryl-daemon`, `@yggdryl/wasm`, `@yggdryl/site`, and the `yggdryl` Node CLI package for macOS, Linux, and Windows.

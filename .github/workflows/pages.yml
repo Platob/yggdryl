@@ -1,0 +1,67 @@
+name: Verify & Refresh /docs GitHub Pages
+
+# GitHub Pages is configured to publish directly from the `/docs` folder on the `main` branch.
+# This workflow verifies `/docs` builds cleanly from `/rust` + `/node` on push/PR and supports
+# optional manual workflow_dispatch regeneration.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "docs/**"
+      - "node/**"
+      - "rust/core/**"
+      - "rust/wasm/**"
+      - ".github/workflows/pages.yml"
+  pull_request:
+    paths:
+      - "docs/**"
+      - "node/**"
+      - "rust/core/**"
+      - "rust/wasm/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-docs:
+    name: Build & Smoke-Test /docs Portal via Rust WASM & /node
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (wasm32-wasip1)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Cache Cargo registry & WASM build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target/wasm32-wasip1/
+          key: ${{ runner.os }}-yggdryl-docs-wasm-${{ hashFiles('rust/Cargo.lock', 'rust/core/Cargo.toml', 'rust/wasm/Cargo.toml') }}
+
+      - name: Build optimized yggdryl-wasm (wasm32-wasip1 release)
+        working-directory: rust
+        run: cargo build -p yggdryl-wasm --release --target wasm32-wasip1
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: node/package-lock.json
+
+      - name: Build /node workspace & verify /docs GitHub Pages portal
+        working-directory: node
+        run: |
+          npm install
+          npm run build:docs
+          npm run typecheck
+          node ./cli/dist/index.js docs serve --port 0 --smoke-exit

@@ -1,77 +1,64 @@
 # Yggdryl
 
-**Yggdryl** is a pure-Rust, autonomous, live auto-adaptive AI framework with an isolated Claude-CLI-like interactive agent shell. It unifies local quantized LLM inference (`hf` + Candle + `DiskCache`) with remote AWS cloud capacity extension (`aws`) behind cohesive domain-owned `Base*` traits, a live dynamically swapping `Engine`, and an adaptive `BaseURI` / `URI` resource I/O layer (`Lri`/`Lrl`/`Lrn` for local Disk & RAM, `Ari`/`Arn`/`Arl` for AWS).
+**Yggdryl** is an autonomous, hardware-adaptive AI inference, recursive multi-agent (`@A2A`), and universal columnar data framework organized into two cleanly isolated root workspaces:
+- **`/rust`** (`rust/core`, `rust/wasm`, `rust/daemon`): Dual-target pure-Rust core (`native` + `wasm32-wasip1`), optimized WebAssembly library (`yggdryl-wasm`), and headless Tokio HTTP/1.1 + SSE + OpenAI (`/v1`) + MCP (`/mcp`) + DuckDB/Candle/Iceberg service daemon (`yggdryl-daemon`).
+- **`/node`** (`node/wasm`, `node/site`, `node/cli`): Dedicated Node.js workspace housing `@yggdryl/wasm` (Node + Browser zero-copy Rust WebAssembly library compiled directly from `rust/core`), `@yggdryl/site` (7-section interactive Web Workbench & GitHub Pages static site generator), and `yggdryl` (`node/cli`, built Node.js CLI package & 6-section interactive TUI workbench).
+- **`/docs`** ([docs/README.md](docs/README.md)): Full 12-chapter GitHub Pages documentation portal & client-side Browser WebAssembly Playground (`docs/index.html`, `docs/playground.html`, `docs/assets/yggdryl_wasm.wasm.gz`, `docs/content/*.md`), generated via `/node` (`npm --prefix node run build:docs`) and published directly from `main:/docs`.
 
-See [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md) for full architecture and guidelines.
+See [docs/README.md](docs/README.md), [IMPLEMENTATION_GUIDELINES.md](IMPLEMENTATION_GUIDELINES.md), and [AGENTS.md](AGENTS.md) for full documentation, architecture, and workspace rules.
 
 ---
 
 ## Architecture Highlights
 
-- **Workspace Separation**:
-  - Core library (`yggdryl` in `/rust/src` & `/rust/tests`) — pure library with zero CLI dependencies.
-  - Isolated CLI crate (`yggdryl-cli` in `/rust/cli`, binary `yggdryl`) — Claude-CLI-like interactive `Shell` and CLI subcommands.
-- **Symmetric Adaptive `Scheme`, `BaseURI`/`URI`, `BaseURL`/`URL`, `BaseURN`/`URN` (`src/uri/` & `src/aws/uri.rs`)**:
-  - Shared `Scheme` enum supporting multi-alias dispatch (`file`/`local`/`fs`, `mem`/`ram`/`memory`, `s3`/`s3a`/`s3n`, `hf`/`huggingface`, `http`/`https`/`ws`/`wss`) with unified getters, setters, generic `with_*` builders, `Clone`/`clone_box`, full `URI`/`URL`/`URN` interop, and async `read_bytes`/`write_bytes`/`exists`/`delete`:
-    - **Disk (`src/uri/local.rs`)**: Dedicated `Lri` (`Lrl` + `Lrn`) with cross-platform Windows/Linux/UNC/encoded-URL path normalization and atomic disk I/O.
-    - **Memory (`src/uri/mem.rs`)**: Dedicated `Mri` (`Mrl` + `Mrn`) backed by thread-safe zero-copy `RamStore` (`mem://`, `ram://`, `memory://`, `mrn:`).
-    - **HTTP / WebSocket / HF (`src/uri/http.rs`)**: Full `HttpUri` with default-port normalization, TLS/WS transforms, HTTP verbs (`GET`/`PUT`/`POST`/`HEAD`/`DELETE`), and HuggingFace Hub builders.
-    - **AWS (`src/aws/uri.rs`)**: `Ari` (`Arn` + `Arl`) for `arn:aws:...`, `s3`/`s3a`/`s3n://...`, Bedrock, and SageMaker with SigV4-authenticated byte I/O.
-  - `CacheKey = URI` — every local, memory, HF, HTTP, or AWS identifier works directly as a `DiskCache` key.
-- **Live Auto-Adaptive `Engine` (`src/engine/` & `src/hardware/`)**:
-  - Manages a dynamic pool of backends (`LocalEngine`, `AwsEngine`, custom `BaseEngine`s) with live hardware RAM/CPU profiling, warm-model bonuses, rolling EMA latency & tok/s tracking, and circuit-breaker cooldowns — swapping freely across local and cloud compute without rigid local/remote modes.
-- **Dedicated Provider Modules**:
-  - `src/hf/` — HuggingFace Hub config (`HfConfig`) and cached source (`HfSource`).
-  - `src/aws/` — AWS URI (`Ari`/`Arn`/`Arl`), config (`AwsConfig`), pure-Rust `AwsSigV4`, `AwsSource`, and `AwsEngine`.
-- **Generic Streaming, Zero-Copy `mmap`, Tiered DRAM & Apache Arrow IPC Memory (`src/uri/stream.rs`, `src/memory/`)**:
-  - `BaseURI::{read_mmap, read_stream, write_stream}` with `StreamBatchConfig` (OS `mmap` on Disk, zero-copy `Arc<Vec<u8>>` in RAM, chunked HTTP/S3 streams).
-  - `DramPool` (`.cache/yggdryl/dram`): Live GPU/RAM/CPU/Disk auto-spilling memory pool with zero-copy `mmap` reads, hot promotion, and a dedicated Garbage Collector.
-  - `ArrowMemoryStore` (`.cache/yggdryl/ai`): Apache Arrow IPC columnar cache & categorized context memory with semantic classification, similarity recall, and async auto-compaction.
-- **Mixture of Experts & Model Self-Improvement (`src/agent/moe.rs`, `src/agent/self_improve.rs`)**:
-  - `MoeRouter` categorizes prompts, selects optimal models/experts, warms categorized memories in `DramPool`, and tracks live per-expert telemetry.
-  - `SelfImprover` refines & shrinks real GGUF/vector weights (outlier clipping, magnitude pruning, Q4/Q8 block quantization) into Arrow IPC artifacts stored at any `URL` (local `.cache/yggdryl/ai/models` first, seamlessly stream-exportable to AWS `s3://...`).
-- **Automated Cross-Platform Releases**:
-  - `.github/workflows/release.yml` monitors `version` in `rust/Cargo.toml` on `main` and automatically publishes GitHub Releases with prebuilt `yggdryl` binaries for Linux, macOS, and Windows.
+- **Full Rust + Full Node.js Interop (`node/wasm` + `node/site` + `node/cli` <-> `rust/core` + `rust/wasm` + `rust/daemon`)**:
+  - **`node/wasm` (`@yggdryl/wasm`)**: Release-optimized Rust WebAssembly library compiled directly from `rust/core` (`wasm32-wasip1`) with zero-warning pure-TypeScript WASI preview1 host bindings, live Node `os` hardware topology sync, and zero-copy `Uint8Array` Arrow/Parquet/CSV/TSV/JSON/JSONL/Avro/Iceberg/Compression/URI/SQL/Placement execution.
+  - **`node/site` (`@yggdryl/site`)**: Self-contained 7-section interactive Web Workbench (`Overview & Topology`, `Models & 3-Tier Placement`, `Engine & MemoryLedger`, `UUIDv7 Agents & Streaming Chat`, `Universal 9-Format Data I/O Lab`, `DuckDB SQL & Iceberg v3`, `AI Memory, URI, MCP & Docs`) served via `yggdryl site` and `yggdryl serve`.
+  - **`node/cli` (`yggdryl`)**: Packable/publishable Node.js CLI package (`bin: yggdryl`) and 6-section interactive TUI workbench executing single-file/in-memory Data I/O, URI/ARN parsing, SQL expressions, compression, 3-tier hardware topology, model placement, and header inspection **in-process via `@yggdryl/wasm` in `<1ms`**, while interoperating seamlessly with `yggdryl-daemon` for persistent HTTP/OpenAI/MCP serving, Candle local LLM inference, multi-table C++ DuckDB SQL, and UUIDv7 multi-agent sessions.
+  - **`rust/core` (`yggdryl`) & `rust/daemon` (`yggdryl-daemon`)**: First-class pure-Rust core library with per-domain integration suites (`rust/core/tests/<domain>_tests.rs`) and headless control-plane daemon.
+- **3-Tier Large-Model Inference & Crash-Proof `MemoryLedger` (`hardware`, `memory`, `engine`)**:
+  - **`DeviceTopology` & `TieredPlacementPlanner`**: Models `DeviceVram`, `HostRam`, `VolumeSsd`, and Apple Silicon Unified Memory without double-counting; plans `WholeInDevice`, `DevicePlusHostRam`, `StreamedFromRam`, and `StreamedFromSsd`; auto-negotiates power-of-two context windows (`"64K of 256K"`) and `Fp16`/`Q8_0`/`Q4_0` KV precision; and ranks models in the `>= 10 tok/s` usable tier by intelligence index with quant-ladder deduplication.
+  - **`MemoryLedger` & `EngineSupervisor`**: Separates non-yieldable `Committed` working sets from `seconds_saved_per_byte`-ranked `Cache` claims, executes 7-step transactional capacity negotiation + `flex_idle()` reclamation, configurable RAM/VRAM `MemoryLimits`, and active device selection.
+  - **`TieredExpertBank`, `PromptLookupDrafter` & `LocalEngine`**: Zero-copy OS `mmap` sparse-MoE expert indexing with Markov/EMA cross-layer prefetching, zero-VRAM N-gram speculative drafting, standalone GGUF embedded `tokenizer.ggml.*` reconstruction, chunked micro-batch prefill, shared prefix KV continuation, and out-of-core streaming GGUF rewriting (`SelfImprover`).
+- **Managed RFC 9562 UUIDv7 Agents & Recursive `@A2A` Hierarchy (`agent`)**:
+  - URI-addressed stateful agents backed by 34-column Arrow IPC + Iceberg v3 memory, zero-copy `fork`/templates, recursive nested specialist child CRUD (`tree`, `child`, `route`, `delegate`, `optimize`), `Autonomous`/`Guided` modes, `MoeRouter`, `SelfCritic`, and memory-to-GGUF `consolidate`.
+- **Universal `BaseTable` & `Table` Across 9 Formats & 6 Generic I/O Modes (`table`, `duckdb_ext`, `iceberg`, `expr`)**:
+  - Streamed Arrow 60 reads, writes, conversions, auto-cast, optimistic auto-create, and schema evolution across **Arrow IPC**, **Apache Iceberg v3**, **Auto-Spill Mmap DRAM**, **Parquet**, **JSON**, **JSON Lines**, **CSV**, **TSV**, and **Avro** (plus `.gz`/`.zst`/`.lz4` and `.zip#entry` virtual archives).
+  - Generic `WriteMode`s across every format: `Append`, `Overwrite`, `OverwriteRange`, `AppendBy` (skip existing keys), `MergeBy` (upsert + partial-column retention), and `ErrorIfExists`, driven by generic `BySelector` (`--by`, `--order-by`, `--keep first|last`).
 
 ---
 
 ## Quick Start
 
 ```bash
-cd rust
+# 1. Build the Rust WebAssembly core & native daemon, and verify the Rust workspace
+cargo build --manifest-path rust/Cargo.toml -p yggdryl-wasm --target wasm32-wasip1 --release
+cargo build --manifest-path rust/Cargo.toml -p yggdryl-daemon --release
+cargo test --manifest-path rust/Cargo.toml --workspace
 
-# Build the release CLI binary
-cargo build -p yggdryl-cli --release
+# 2. Install, build, test & pack the Node packages inside /node
+npm --prefix node install
+npm --prefix node run build
+npm --prefix node test
+npm --prefix node run pack:cli
 
-# Launch the interactive Claude-CLI-like agent shell (defaults to lightweight smollm2-135m-q4)
-cargo run -p yggdryl-cli --release
+# 3. Inspect 3-tier hardware, model recommendations, and service status
+node ./node/cli/dist/index.js status
+node ./node/cli/dist/index.js hardware
+node ./node/cli/dist/index.js models recommend
+node ./node/cli/dist/index.js models show qwen3-30b-a3b-q4
 
-# Ask a single-shot question locally (streams tokens live)
-cargo run -p yggdryl-cli --release -- ask "What is Rust in one sentence?" --max-tokens 64
+# 4. Universal Data Read/Write (in-process Rust WASM!) & DuckDB 2.0 SQL with generic I/O modes & BySelector
+node ./node/cli/dist/index.js data write ./events.parquet --mode overwrite --input '[{"id":1,"region":"eu","v":10}]'
+node ./node/cli/dist/index.js data write ./events.parquet --mode merge-by --by id --order-by v --keep last --input '[{"id":1,"v":99},{"id":2,"region":"us","v":20}]'
+node ./node/cli/dist/index.js sql "SELECT region, SUM(v) AS total FROM './events.parquet' GROUP BY region"
 
-# Inspect host hardware profile & compute tier
-cargo run -p yggdryl-cli --release -- hardware
-
-# List registered local (hf) & remote (aws) models
-cargo run -p yggdryl-cli --release -- models
-
-# Inspect any URI / LRI / LRL / LRN / ARI / ARN / ARL / local path
-cargo run -p yggdryl-cli --release -- inspect-id "mem://kv/session1"
-cargo run -p yggdryl-cli --release -- inspect-id "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-3-5-haiku-20241022-v1:0"
-
-# Pre-download & cache a model locally
-cargo run -p yggdryl-cli --release -- pull smollm2-135m-q4
-
-# Run the entire workspace test suite (isolated domain tests + real SmolLM2-135M E2E test)
-cargo test --workspace --release
-```
-
-### Optional AWS Cloud Capacity Extension
-
-```bash
-export AWS_ACCESS_KEY_ID="..."
-export AWS_SECRET_ACCESS_KEY="..."
-export AWS_REGION="us-east-1"
+# 5. Launch the Interactive Web Workbench, OpenAI (/v1) & MCP (/mcp) Server, Terminal TUI, or GitHub Pages Docs
+node ./node/cli/dist/index.js site --open
+node ./node/cli/dist/index.js serve --background
+node ./node/cli/dist/index.js tui
+npm --prefix node run build:docs
+node ./node/cli/dist/index.js docs serve --open
 ```
 
 ---

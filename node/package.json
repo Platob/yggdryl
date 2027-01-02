@@ -1,0 +1,39 @@
+{
+  "name": "yggdryl-node-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Yggdryl Node.js workspace isolating @yggdryl/wasm (Rust WebAssembly core), @yggdryl/site (Interactive Web Workbench), and yggdryl (/node/cli built CLI package)",
+  "type": "module",
+  "workspaces": [
+    "wasm",
+    "site",
+    "cli"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:wasm-bin": "node ./wasm/scripts/sync-wasm.mjs --build",
+    "sync:wasm": "node ./wasm/scripts/sync-wasm.mjs",
+    "build:wasm": "npm --workspace=wasm run build",
+    "build:site": "npm --workspace=site run build",
+    "build:cli": "npm --workspace=cli run build",
+    "build": "npm --workspace=wasm run build && npm --workspace=site run build && npm --workspace=cli run build",
+    "typecheck": "npm --workspace=wasm run typecheck && npm --workspace=site run typecheck && npm --workspace=cli run typecheck",
+    "test:wasm": "npm --workspace=wasm run test",
+    "test:site": "npm --workspace=site run test",
+    "test:cli": "npm --workspace=cli run test",
+    "test": "npm --workspace=wasm run test && npm --workspace=site run test && npm --workspace=cli run test",
+    "pack:cli": "npm run build && npm pack --workspace=cli",
+    "build:docs": "npm run build && node ./cli/dist/index.js docs build",
+    "build:pages": "npm run build && node ./cli/dist/index.js docs build --stage-wasm",
+    "serve:docs": "node ./cli/dist/index.js docs serve",
+    "site": "node ./cli/dist/index.js site",
+    "yggdryl": "node ./cli/dist/index.js"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Platob/yggdryl.git"
+  }
+}

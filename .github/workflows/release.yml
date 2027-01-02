@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - "rust/**"
+      - "node/**"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
@@ -14,7 +15,7 @@ permissions:
 
 jobs:
   check-version:
-    name: Check Cargo version
+    name: Check Cargo & Node CLI version
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.ver.outputs.version }}
@@ -25,7 +26,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Extract version and check if tag exists
+      - name: Verify Node CLI & Extract version
         id: ver
         shell: bash
         run: |
@@ -42,7 +43,7 @@ jobs:
           fi
 
   build:
-    name: Build CLI (${{ matrix.artifact_name }})
+    name: Build WASM, Node CLI & Daemon (${{ matrix.artifact_name }})
     needs: check-version
     if: needs.check-version.outputs.should_release == 'true'
     runs-on: ${{ matrix.os }}
@@ -53,57 +54,77 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             artifact_name: yggdryl-linux-x86_64
-            bin_name: yggdryl
+            bin_name: yggdryl-daemon
             archive_ext: tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             artifact_name: yggdryl-linux-aarch64
-            bin_name: yggdryl
+            bin_name: yggdryl-daemon
             archive_ext: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: yggdryl-macos-aarch64
-            bin_name: yggdryl
+            bin_name: yggdryl-daemon
             archive_ext: tar.gz
           - os: macos-latest
             target: x86_64-apple-darwin
             artifact_name: yggdryl-macos-x86_64
-            bin_name: yggdryl
+            bin_name: yggdryl-daemon
             archive_ext: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: yggdryl-windows-x86_64
-            bin_name: yggdryl.exe
+            bin_name: yggdryl-daemon.exe
             archive_ext: zip
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
+      - name: Install Rust toolchain (native + wasm32-wasip1)
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},wasm32-wasip1
 
-      - name: Build yggdryl CLI binary
+      - name: Build yggdryl-wasm & yggdryl-daemon Rust artifacts
         working-directory: rust
-        run: cargo build -p yggdryl-cli --release --target ${{ matrix.target }}
+        run: |
+          cargo build -p yggdryl-wasm --release --target wasm32-wasip1
+          cargo build -p yggdryl-daemon --release --target ${{ matrix.target }}
+
+      - name: Install Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build & verify Node packages (@yggdryl/wasm + yggdryl CLI)
+        working-directory: node
+        run: |
+          npm install
+          npm run build
+          npm run typecheck
 
       - name: Package release artifacts (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p dist
+          mkdir -p dist/bundle/bin dist/bundle/node/wasm dist/bundle/node/cli
           BIN="rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          cp "${BIN}" "dist/${{ matrix.artifact_name }}"
-          tar -C "rust/target/${{ matrix.target }}/release" -czf "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" "${{ matrix.bin_name }}"
+          cp "${BIN}" "dist/bundle/bin/${{ matrix.bin_name }}"
+          cp -r node/wasm/dist node/wasm/wasm node/wasm/package.json dist/bundle/node/wasm/
+          cp -r node/cli/dist node/cli/package.json dist/bundle/node/cli/
+          tar -C "dist/bundle" -czf "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" .
+          rm -rf dist/bundle
 
       - name: Package release artifacts (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist/bundle/bin, dist/bundle/node/wasm, dist/bundle/node/cli | Out-Null
           $bin = "rust/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
-          Copy-Item $bin "dist/${{ matrix.artifact_name }}.exe"
-          Compress-Archive -Path $bin -DestinationPath "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" -Force
+          Copy-Item $bin "dist/bundle/bin/${{ matrix.bin_name }}"
+          Copy-Item -Recurse node/wasm/dist, node/wasm/wasm, node/wasm/package.json "dist/bundle/node/wasm/"
+          Copy-Item -Recurse node/cli/dist, node/cli/package.json "dist/bundle/node/cli/"
+          Compress-Archive -Path "dist/bundle/*" -DestinationPath "dist/${{ matrix.artifact_name }}.${{ matrix.archive_ext }}" -Force
+          Remove-Item -Recurse -Force dist/bundle
 
       - name: Upload built artifacts
         uses: actions/upload-artifact@v4

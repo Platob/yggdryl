@@ -4,6 +4,18 @@ target/
 **/*.rs.bk
 *.pdb
 
+# Node workspace build artifacts & dependencies
+node_modules/
+/node/node_modules/
+/node/wasm/dist/
+/node/wasm/wasm/*.wasm
+/docs/assets/*.wasm
+/node/site/dist/
+/node/cli/dist/
+/node/cli/*.tgz
+/node/*.tgz
+*.tsbuildinfo
+
 # Local model cache & runtime state
 .yggdryl/
 *.gguf
